@@ -8,6 +8,7 @@ through `https://ads-b.arkturis.com`.
 |---|---|
 | `adsb_forecaster.py` | Polls adsb.lol 250 NM circles (self-tuning rate), tracks every aircraft, forecasts paths, detects landings, filters LADD aircraft, writes `feed.json` every 5 s |
 | `swim_ingest.py` | FAA SWIM (SCDS) ingest: SFDPS and TFMS flight plans, routes, assigned altitudes and radar positions; NASR fix/airway lookup; IndustryLADD list |
+| `circles.py` | The query circles (20 coverage, 19 terminal areas) and the demand file shared by the other two |
 | `feed_server.py` | HTTP API over `feed.json`, in the adsb.lol v2 format (`/v2/point/...`, `/v2/box/...`, `/v2/all`, `/v2/hex/...`, `/health`; `?path=1`, `?lead=`) |
 | `deploy/` | systemd units and the nginx location block |
 
@@ -29,10 +30,27 @@ Data the repo doesn't include (it's large or updated monthly):
 Run with `python3 adsb_forecaster.py` and `python3 feed_server.py --feed feed.json --port 8090`
 (each has `--help`). Set `ADSBLOL_API_KEY` if adsb.lol requires a key.
 
+## Saving adsb.lol queries
+
+adsb.lol allows 500 queries a day without a key (more with a feeder or sponsor key), so the forecaster only
+polls where someone is looking:
+
+- `feed_server.py` notes the circle each `/v2/point` or `/v2/box` request falls in (the terminal-area circle
+  if it's inside one, otherwise the nearest coverage circle) and writes `demand.json`. `/v2/all` and
+  hex/callsign/registration lookups don't count.
+- `adsb_forecaster.py` never polls a circle with no request in the last 15 minutes, however stale its
+  traffic. Among the rest it picks the biggest uncertainty reduction, weighted by how much each circle is
+  being viewed. With nobody looking, it makes no queries.
+- The daily budget (`--daily-budget`, default 500, counted per UTC day like adsb.lol) is spread over the
+  rest of the day, with a burst of 20 when someone starts looking. Unused queries roll into later in the day.
+- `--demand ""` turns demand weighting off and polls everywhere, as before.
+
+Both services must share a working directory (or pass matching `--demand` paths).
+
 ## Privacy
 
 Request coordinates are rounded to 0.1° and nothing writes an access log, so no user location finer than
-0.1° is stored. LADD aircraft are removed from every public output.
+0.1° is stored. `demand.json` holds only circle names and times. LADD aircraft are removed from every public output.
 
 ## Data terms
 

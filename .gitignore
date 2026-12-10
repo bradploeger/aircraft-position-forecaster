@@ -6,6 +6,7 @@ swim_config.json
 positions.json
 public_positions.json
 feed.json
+demand.json
 aircraft_info.json
 aircraft_db.sqlite*
 swim_plans.json

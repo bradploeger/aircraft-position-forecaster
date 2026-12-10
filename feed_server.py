@@ -30,6 +30,11 @@ and this server writes no access log at all. Configure nginx with access_log off
 these paths too (see the deployment notes). Distances ("dst"/"dir") are measured from
 the rounded point; clients should compute exact geometry from their own position.
 
+Demand: each /v2/point, /v2/lat and /v2/box request adds one count to the circle its (rounded) centre
+falls in, and those counts go to demand.json, which tells adsb_forecaster.py where to poll. Only the
+circle's name and the time are kept. /v2/all and the hex/callsign/reg lookups carry no location and
+count for nothing.
+
 Run:  python3 feed_server.py --feed feed.json --port 8090
 Requires: Python 3.9+, numpy
 """
@@ -38,6 +43,8 @@ import os, re, json, math, time, gzip, logging, argparse, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 import numpy as np
+
+from circles import circle_for, DemandRecorder
 
 EARTH_NM = 3440.065
 PRIVACY_ROUND_DEG = 0.1
@@ -211,6 +218,7 @@ ROUTES = [
 class Handler(BaseHTTPRequestHandler):
     server_version = "TrafficFeed/1.0"
     feed: Feed = None
+    demand: DemandRecorder = None
     cache: dict = {}
     cache_lock = threading.Lock()
 
@@ -287,6 +295,7 @@ class Handler(BaseHTTPRequestHandler):
             r = min(r, MAX_RADIUS_NM)
             rp = r + ROUND_PAD_NM
             center = (lat, lon)
+            self._wanted(lat, lon)
             key = ("p", lat, lon, round(r, 1))
             sel = lambda la, lo: dist_dir(lat, lon, la, lo)[0] <= rp
         elif kind == "box":
@@ -296,6 +305,7 @@ class Handler(BaseHTTPRequestHandler):
             n_, e_ = math.ceil(n_ / step) * step, math.ceil(e_ / step) * step
             if s_ >= n_ or w_ >= e_:
                 return self._send(400, {"msg": "box must be south/north/west/east with south<north, west<east"})
+            self._wanted((s_ + n_) / 2, (w_ + e_) / 2)
             key = ("b", round(s_, 1), round(n_, 1), round(w_, 1), round(e_, 1))
             sel = lambda la, lo: (la >= s_) & (la <= n_) & (lo >= w_) & (lo <= e_)
         elif kind == "all":
@@ -322,15 +332,34 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, body=hit)
 
 
+    def _wanted(self, lat, lon):
+        if self.demand is not None and -90 <= lat <= 90 and -180 <= lon <= 180:
+            self.demand.record(circle_for(lat, lon))
+
+
+def _flush_loop(rec):
+    while True:                      # keeps fading weights current while requests are few
+        time.sleep(30)
+        rec.flush(force=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--feed", default="feed.json", help="feed file written by adsb_forecaster.py")
     ap.add_argument("--host", default="127.0.0.1", help="bind address (keep 127.0.0.1 behind nginx)")
     ap.add_argument("--port", type=int, default=8090)
+    ap.add_argument("--demand", default=None,
+                    help="where to write the demand file for adsb_forecaster.py (default: demand.json beside the "
+                         "feed file; empty string = don't record demand)")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     Handler.feed = Feed(args.feed)
     Handler.feed.refresh()
+    dpath = os.path.join(os.path.dirname(os.path.abspath(args.feed)), "demand.json") if args.demand is None else args.demand
+    if dpath:
+        Handler.demand = DemandRecorder(dpath)
+        Handler.demand.flush(force=True)
+        threading.Thread(target=_flush_loop, args=(Handler.demand,), daemon=True).start()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
     logging.info("traffic feed on http://%s:%d (feed: %s, %d aircraft)", args.host, args.port, args.feed,

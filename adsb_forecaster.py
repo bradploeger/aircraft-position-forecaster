@@ -7,8 +7,11 @@ ADS-B position forecaster for the lower 48 (adsb.lol v2 API + optional FAA SWIM)
   interval that triggered the 429, and only re-probes faster after a hold period that
   doubles each time the same limit is hit, so 429s become rare once the limit is found.
   Never queries the same circle more than once per 20 s.
-- Picks each query greedily: the circle whose refresh removes the most forecast
-  uncertainty right now (busy / maneuvering airspace wins).
+- Only polls circles people are looking at: feed_server.py records the circle of each
+  traffic request in demand.json, and a circle with no request in 15 minutes is skipped
+  however stale its traffic is. Among the rest, picks the circle whose refresh removes the
+  most forecast uncertainty, weighted by how much it is being viewed.
+- Spreads a daily query budget (adsb.lol's quota, 500 by default) across the UTC day.
 - Dead-reckons each aircraft with ground speed + track (wind included), decaying turn
   rate, acceleration, and vertical rate capped at the selected/assigned altitude.
 - With SWIM (swim_ingest.py) it also:
@@ -27,6 +30,7 @@ Files
   aircraft_info.json     per-aircraft details keyed by ICAO hex
   aircraft_db.sqlite     type / registration / LADD flag per airframe (downloaded, refreshed weekly)
   swim_plans.json        flight plan cache (written by swim_ingest.py)
+  demand.json            read only: which circles are being viewed (written by feed_server.py)
 
 Requires: Python 3.9+, numpy; for SWIM also solace-pubsubplus.
 Run:  python3 adsb_forecaster.py          (python3 adsb_forecaster.py --help for options)
@@ -37,6 +41,8 @@ import os, io, re, csv, gzip, json, math, time, random, sqlite3, logging, argpar
 from collections import deque
 from dataclasses import dataclass, replace
 import numpy as np
+
+from circles import COVERAGE_CENTERS, HUB_CENTERS, TERMINAL_RADIUS_NM, CIRCLES, read_demand
 
 try:
     import swim_ingest as swim_mod
@@ -59,6 +65,9 @@ MIN_INTERVAL_S = 1.0           # never faster than this (override with --min-int
 MAX_INTERVAL_S = 60.0
 QUERY_JITTER_NM = 3.0          # Gaussian noise (std dev, NM) added to each query point; 0 = off
 TIME_JITTER = 0.15             # Gaussian noise on the wait between queries (fraction of interval); 0 = off
+DAILY_BUDGET = 500             # adsb.lol queries allowed per UTC day (their quota without a key); 0 = no limit
+BUDGET_BURST = 20              # queries that can go out back to back when someone starts looking
+DEMAND_PATH = "demand.json"    # written by feed_server.py: which circles people are viewing
 MIN_REVISIT_S = 20.0           # never the same circle more than once per 20 s
 INFO_SAVE_EVERY_S = 60.0
 FEED_EVERY_S = 5.0             # how often feed.json (for feed_server.py) is rewritten
@@ -71,24 +80,7 @@ SWIM_PREFER_S = 15.0
 HIST_EVERY_S = 60.0            # keep one past state per minute for forecast scoring           # use a SWIM radar position over ADS-B only if this much newer
 EARTH_NM = 3440.065
 
-COVERAGE_CENTERS = [
-    (46.699, -119.191), (40.726, -121.811), (35.753, -118.852), (47.809, -108.517),
-    (41.429, -112.260), (34.450, -111.383), (42.727, -103.944), (38.365, -103.779),
-    (32.569, -102.932), (47.604, -96.774), (41.962, -95.164), (35.673, -95.146),
-    (29.781, -96.449), (32.587, -88.503), (44.641, -87.458), (39.511, -86.534),
-    (40.185, -78.047), (34.723, -80.351), (28.024, -82.136), (43.908, -71.407),
-]
-HUB_CENTERS = {
-    "NYC": (40.70, -73.95), "CHI": (41.90, -87.80), "ATL": (33.64, -84.43),
-    "DFW": (32.85, -97.00), "DEN": (39.86, -104.67), "LAX": (33.95, -118.20),
-    "SFO": (37.62, -122.20), "SEA": (47.45, -122.31), "PHX": (33.43, -112.01),
-    "LAS": (36.08, -115.15), "SFL": (26.00, -80.20), "MCO": (28.43, -81.31),
-    "WAS": (38.95, -77.20), "BOS": (42.36, -71.01), "IAH": (29.99, -95.34),
-    "MSP": (44.88, -93.22), "DTW": (42.22, -83.36), "CLT": (35.21, -80.95),
-    "PHL": (39.87, -75.24),
-}
 HUB_POINTS = np.array(list(HUB_CENTERS.values()))
-TERMINAL_RADIUS_NM = 40
 
 PHASES = ("ground", "cruise", "climb_desc", "turning", "terminal", "route")
 PRIOR = {
@@ -688,6 +680,58 @@ class RateController:
             self.interval = START_INTERVAL_S
 
 
+class QueryBudget:
+    """Keeps adsb.lol queries within a daily quota (counted per UTC day, as adsb.lol does).
+
+    A token bucket refilled at (queries left today) / (seconds left today), holding at most BUDGET_BURST:
+    when someone starts looking, the first queries go out quickly, then they are spread out. Queries not
+    used while nobody is looking raise the rate for the rest of the day. Every attempt counts, including
+    ones answered with an error, since the server counts them too."""
+
+    def __init__(self, limit=DAILY_BUDGET, burst=BUDGET_BURST, clock=time.time):
+        self.limit, self.burst = int(limit), float(burst)
+        self.day = int(clock() // 86400)
+        self.used = 0
+        self.tokens = self.burst
+        self.t = clock()
+
+    def _roll(self, now):
+        day = int(now // 86400)
+        if day != self.day:
+            self.day, self.used = day, 0
+        left = self.limit - self.used
+        rate = left / max(60.0, (day + 1) * 86400 - now)
+        self.tokens = min(self.burst, self.tokens + max(0.0, now - self.t) * rate)
+        self.t = now
+
+    def available(self, now) -> bool:
+        if self.limit <= 0:
+            return True
+        self._roll(now)
+        return self.used < self.limit and self.tokens >= 1.0
+
+    def spend(self, now):
+        if self.limit <= 0:
+            return
+        self._roll(now)
+        self.used += 1
+        self.tokens = max(0.0, self.tokens - 1.0)
+
+    def status(self, now):
+        if self.limit <= 0:
+            return f"{self.used} queries today (no daily limit)"
+        self._roll(now)
+        left = self.limit - self.used
+        return f"{self.used}/{self.limit} queries today, about 1 per {max(60.0, (self.day + 1) * 86400 - now) / max(left, 1):.0f} s from now"
+
+    def to_json(self):
+        return {"day": self.day, "used": self.used}
+
+    def from_json(self, d):
+        if int(d.get("day", -1)) == self.day:
+            self.used = int(d.get("used", 0))
+
+
 # ----------------------------------------------------------------------------- forecaster
 @dataclass
 class Candidate:
@@ -709,6 +753,10 @@ class Forecaster:
         self.cands = [Candidate(f"C{i+1}", la, lo) for i, (la, lo) in enumerate(COVERAGE_CENTERS)]
         self.cands += [Candidate(k, la, lo) for k, (la, lo) in HUB_CENTERS.items()]
         self.rate = RateController(floor=min_interval)
+        self.budget = QueryBudget(DAILY_BUDGET, clock=clock)
+        self.demand_path = DEMAND_PATH         # "" = poll everywhere, as before demand weighting
+        self.demand: dict = {}
+        self._demand_warned = False
         self.info = AircraftInfo()
         self.swim = swim                       # swim_ingest.SwimFusion or None
         self.call_hex: dict[str, tuple] = {}   # callsign -> (hex, time), learned from ADS-B
@@ -800,9 +848,13 @@ class Forecaster:
         expected = np.array([c.expected if c.expected >= 0 else 300.0 for c in self.cands])
         gain = gain + (np.maximum(expected - inside, 0) + rates * since) * lost_var
         gain = gain * (1 + 1e-6 * np.random.rand(len(gain)))
+        if self.demand_path:
+            # Only where people are looking, however much a query elsewhere would help the forecasts.
+            w = np.array([self.demand.get(c.name, 0.0) for c in self.cands])
+            gain = np.where(np.array([c.name in self.demand for c in self.cands]), gain * (1.0 + np.log1p(w)), -np.inf)
         recent = np.array([now - c.last_attempt < MIN_REVISIT_S for c in self.cands])
         gain[recent] = -np.inf
-        if np.all(recent):
+        if not np.isfinite(gain).any():
             return None
         return self.cands[int(np.argmax(gain))]
 
@@ -1084,7 +1136,7 @@ class Forecaster:
                 "candidates": {c.name: {"last_t": c.last_t, "new_rate": c.new_rate, "expected": c.expected}
                                for c in self.cands},
                 "error_model": self.err.to_json(),
-                "rate": self.rate.to_json()}
+                "rate": self.rate.to_json(), "budget": self.budget.to_json()}
 
     def bootstrap(self, path):
         try:
@@ -1132,6 +1184,8 @@ class Forecaster:
             self.err.from_json(st["error_model"])
         if st.get("rate"):
             self.rate.from_json(st["rate"])
+        if st.get("budget"):
+            self.budget.from_json(st["budget"])
         logging.info("bootstrapped %d tracks from %s (file %.0f s old)", n, path, now - gen)
         return n
 
@@ -1152,17 +1206,31 @@ class Forecaster:
             return self.rate.interval
         return self.rate.interval * max(0.5, 1.0 + random.gauss(0, self.time_jitter))
 
+    def refresh_demand(self, now):
+        if not self.demand_path:
+            return
+        d = read_demand(self.demand_path, now)
+        if d is None:
+            if not self._demand_warned:
+                logging.warning("no %s yet (written by feed_server.py): no adsb.lol queries until someone "
+                                "requests traffic", self.demand_path)
+                self._demand_warned = True
+            d = {}
+        self.demand = d
+
     # -- main loop
     def step(self):
         now = self.clock()
         self.expire(now)
         self.merge_swim(now)
-        if now < self.rate.pause_until:
+        if now < self.rate.pause_until or not self.budget.available(now):
             return
+        self.refresh_demand(now)
         cand = self.choose_query(now)
         if cand is None:
             return
         cand.last_attempt = now
+        self.budget.spend(now)
         qlat, qlon = self.jitter(cand.lat, cand.lon)
         try:
             data = self.fetch(qlat, qlon)
@@ -1235,7 +1303,8 @@ class Forecaster:
                 self.swim.housekeeping(now)
             if now - last_log >= 600:
                 last_log = now
-                logging.info("tracking %d | %s", len(self.tracks), self.rate.status(now))
+                logging.info("tracking %d | %s | %s | viewed: %s", len(self.tracks), self.rate.status(now),
+                             self.budget.status(now), ", ".join(sorted(self.demand)) or "nothing")
                 logging.info("error model: %s", self.err.summary())
                 if self.swim is not None:
                     logging.info(self.swim.status())
@@ -1256,6 +1325,11 @@ if __name__ == "__main__":
                     help="std dev (NM) of random noise added to each query point, 0 = off (default %(default)s)")
     ap.add_argument("--time-jitter", type=float, default=TIME_JITTER,
                     help="std dev of random noise on the wait between queries, as a fraction of it (default %(default)s)")
+    ap.add_argument("--daily-budget", type=int, default=DAILY_BUDGET,
+                    help="adsb.lol queries allowed per UTC day, 0 = no limit (default %(default)s)")
+    ap.add_argument("--demand", default=DEMAND_PATH,
+                    help="demand file written by feed_server.py; only circles requested in the last 15 min are "
+                         "polled. Pass an empty string to poll everywhere (default %(default)s)")
     ap.add_argument("--no-swim", action="store_true", help="don't connect to FAA SWIM even if configured")
     ap.add_argument("--fresh", action="store_true", help="ignore saved positions / aircraft info at startup")
     ap.add_argument("-q", "--quiet", action="store_true")
@@ -1274,6 +1348,7 @@ if __name__ == "__main__":
         logging.warning("swim_ingest.py not found: SWIM features and IndustryLADD filtering disabled")
     fc = Forecaster(swim=swim, min_interval=args.min_interval)
     fc.query_jitter_nm, fc.time_jitter = max(0.0, args.jitter_nm), max(0.0, args.time_jitter)
+    fc.budget.limit, fc.demand_path = max(0, args.daily_budget), args.demand
     fc.run(
         args.out, args.lead, bootstrap=not args.fresh, info_path=args.info, public_path=args.public,
         feed_path=args.feed)

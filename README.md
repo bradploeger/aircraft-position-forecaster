@@ -6,7 +6,7 @@ through `https://ads-b.arkturis.com`.
 
 | File | What it does |
 |---|---|
-| `adsb_forecaster.py` | Polls adsb.lol 250 NM circles (self-tuning rate), tracks every aircraft, forecasts paths, detects landings, filters LADD aircraft, writes `feed.json` every 5 s |
+| `adsb_forecaster.py` | Polls adsb.lol 250 NM circles (self-tuning rate), tracks every aircraft, forecasts paths from FAA route data, detects landings, filters LADD aircraft, writes `feed.json` every 5 s |
 | `swim_ingest.py` | FAA SWIM (SCDS) ingest: SFDPS and TFMS flight plans, routes, assigned altitudes and radar positions; NASR fix/airway lookup; IndustryLADD list |
 | `circles.py` | The query circles (20 coverage, 19 terminal areas) and the demand file shared by the other two |
 | `feed_server.py` | HTTP API over `feed.json`, in the adsb.lol v2 format (`/v2/point/...`, `/v2/box/...`, `/v2/all`, `/v2/hex/...`, `/health`; `?path=1`, `?lead=`) |
@@ -57,4 +57,13 @@ Request coordinates are rounded to 0.1° and nothing writes an access log, so no
 
 adsb.lol data is ODbL (share-alike, attribution). FAA SWIM data may be redistributed in derived form but not
 described as FAA data, isn't for operational (NAS-impacting) use, and requires honouring the LADD list.
+## What gets published
+
+Forecasts come only from FAA data. An aircraft following its FAA (SWIM) flight-plan route is
+published with a forecast position and path along that route (`"type": "forecast"`). Every other
+aircraft is published where it was last actually seen (`"type": "observed"`, with `seen_pos` giving
+the age of that report) for up to 2 minutes, then dropped until it is seen again. Nothing is
+dead-reckoned in a straight line. The forecaster still dead-reckons internally to choose its queries
+and learn error rates, but those estimates are never published.
+
 Forecasts are estimates, not for navigation.

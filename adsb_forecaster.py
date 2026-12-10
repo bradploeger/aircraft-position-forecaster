@@ -22,6 +22,11 @@ ADS-B position forecaster for the lower 48 (adsb.lol v2 API + optional FAA SWIM)
       stops using route-following for any class of traffic where it is worse.
 - Learns error-vs-age curves per flight phase from re-observations.
 - Forecasts are kept for up to MAX_STALE_S (15 min).
+- What gets published (feed.json, public_positions.json) follows one rule: an aircraft gets a
+  forecast position and path only when it has FAA data (a SWIM flight-plan route it is
+  following). Every other aircraft is reported where it was last actually seen, with the age of
+  that report, for up to OBSERVED_MAX_S, and then not at all. Dead reckoning is still used
+  internally to choose queries and to learn error rates, but it is never published.
 
 Files
   positions.json         internal: every tracked aircraft + raw fixes + scheduler state
@@ -78,6 +83,7 @@ RADIUS_NM = 250
 MAX_STALE_S = 15 * 60
 PATH_MAX_S = FEED_LEADS[-1]    # forecast paths for display run this far ahead, whatever the age of the last fix
 MAX_POS_AGE_S = 60
+OBSERVED_MAX_S = 120.0         # aircraft without FAA route data: published at their last real position for this long
 SWIM_PREFER_S = 15.0
 HIST_EVERY_S = 60.0            # keep one past state per minute for forecast scoring           # use a SWIM radar position over ADS-B only if this much newer
 EARTH_NM = 3440.065
@@ -827,6 +833,25 @@ class Forecaster:
                 lat[i], lon[i], alt[i] = (a + (b - a) * f for a, b in zip((tr.lat, tr.lon, tr.alt), tr.land))
         return lat, lon, alt
 
+    def has_faa_path(self, tr: Track) -> bool:
+        """True when the aircraft is following an FAA (SWIM) flight-plan route: the only case in which a
+        forecast is published for it."""
+        return tr.route is not None
+
+    def report_predict(self, trs, t_target):
+        """Positions for publication. Aircraft with FAA route data are moved along their route (and down
+        the glide path when lined up with a runway); every other aircraft stays at its last real position.
+        No straight-line extrapolation is ever published."""
+        lat = np.array([t.lat for t in trs], float)
+        lon = np.array([t.lon for t in trs], float)
+        alt = np.array([t.alt for t in trs], float)
+        faa = [i for i, tr in enumerate(trs) if self.has_faa_path(tr)]
+        if faa:
+            sub = [trs[i] for i in faa]
+            plat, plon, palt = self.predict(sub, np.asarray(t_target, float)[faa], force="route")
+            lat[faa], lon[faa], alt[faa] = plat, plon, palt
+        return lat, lon, alt
+
     # -- scheduling
     def choose_query(self, now: float):
         trs = list(self.tracks.values())
@@ -1040,7 +1065,7 @@ class Forecaster:
         if not trs:
             return []
         t = now + lead_s
-        plat, plon, palt = self.predict(trs, np.full(len(trs), t))
+        plat, plon, palt = self.report_predict(trs, np.full(len(trs), t))
         ages = np.array([t - x.t for x in trs])
         sig = np.sqrt(self.err.var(np.array([x.phase for x in trs]), ages))
         out = []
@@ -1054,7 +1079,8 @@ class Forecaster:
                         "lat": round(float(la), 5), "lon": round(float(lo), 5),
                         "alt_ft": int(al), "gs_kt": round(x.gs), "track": round(x.trk, 1),
                         "phase": x.phase, "age_s": round(float(ag), 1), "sigma_nm": round(float(s), 2),
-                        "route_following": bool(self.use_route(x)), "source": x.src,
+                        "route_following": self.has_faa_path(x), "forecast": self.has_faa_path(x),
+                        "source": x.src,
                         "fix": {"key": x.hex, "t": x.t, "lat": x.lat, "lon": x.lon, "alt": x.alt, "gs": x.gs,
                                 "trk": x.trk, "turn": x.turn, "vr": x.vr, "accel": x.accel,
                                 "sel_alt": None if math.isnan(x.sel_alt) else x.sel_alt,
@@ -1077,6 +1103,8 @@ class Forecaster:
         for r in snap:
             if self.blocked(r):
                 continue
+            if not r.get("forecast") and r.get("age_s", 0) > OBSERVED_MAX_S:
+                continue                                   # no FAA data and no recent report: not shown
             q = {k: v for k, v in r.items() if k not in ("fix", "source", "known")}
             pub.append(q)
         return pub
@@ -1090,6 +1118,8 @@ class Forecaster:
         for tr in self.tracks.values():
             if now - tr.t > MAX_STALE_S or now > tr.end + LANDED_GRACE_S:
                 continue
+            if not self.has_faa_path(tr) and now - tr.t > OBSERVED_MAX_S:
+                continue                                   # no FAA data and no recent report: not shown
             inf = self.identity(tr)
             flags = AircraftInfo.flag_names(inf.get("dbFlags"))
             rec = {"reg": inf.get("r"), "flight": tr.flight, "flags": flags, "known": inf["known"]}
@@ -1102,7 +1132,7 @@ class Forecaster:
         if trs:
             rep = [tr for tr in trs for _ in range(L)]
             times = np.array([now + ld for _ in trs for ld in FEED_LEADS], float)
-            plat, plon, palt = self.predict(rep, times)
+            plat, plon, palt = self.report_predict(rep, times)
             ages = np.array([now + ld - tr.t for tr in trs for ld in FEED_LEADS])
             sig = np.sqrt(self.err.var(np.array([tr.phase for tr in rep]), ages))
             sig *= np.maximum(ages / MAX_STALE_S, 1.0)      # errors are only measured up to 15 min: extend the trend
@@ -1115,20 +1145,26 @@ class Forecaster:
                     "emergency": inf.get("emergency"),
                     "flags": [f for f in (AircraftInfo.flag_names(inf.get("dbFlags")) or []) if f != "ladd"] or None,
                     "gs": round(tr.gs, 1), "track": round(tr.trk, 1), "vr": round(tr.vr), "ground": tr.on_ground,
-                    "phase": tr.phase, "route": bool(self.use_route(tr)), "age": round(now - tr.t, 1),
+                    "phase": tr.phase, "route": self.has_faa_path(tr), "age": round(now - tr.t, 1),
+                    # fc: forecast along FAA route data. False: "p" holds the last real position at every lead.
+                    "fc": self.has_faa_path(tr),
                     "arrive": self._arrival_s(tr, now),
                     "p": [[round(float(a), 5), round(float(b), 5), int(c)]
                           for a, b, c in zip(plat[k], plon[k], palt[k])],
                     "s": [round(float(x), 2) for x in sig[k]]})
         return {"generated": now, "leads": list(FEED_LEADS), "max_stale": MAX_STALE_S, "path_max": PATH_MAX_S,
-                "attribution": "Contains data from adsb.lol (ODbL). Forecast positions; not for navigation.",
+                "observed_max": OBSERVED_MAX_S,
+                "attribution": "Contains data from adsb.lol (ODbL). Forecast positions only where FAA route data exists; "
+                               "otherwise last reported positions. Not for navigation.",
                 "aircraft": out}
 
     def _arrival_s(self, tr, now):
         """Seconds after 'now' when the aircraft should have landed, or None.
         Lets the feed server drop flights that have landed."""
         end = tr.end
-        if tr.land is None and self.use_route(tr) and tr.gs >= 50:
+        if not self.has_faa_path(tr):
+            return None                                    # no forecast, so no forecast arrival either
+        if tr.land is None and tr.gs >= 50:
             end = min(end, tr.t + float(tr.route.cum[-1]) / tr.gs * 3600.0)
         return round(end - now, 1) if math.isfinite(end) else None
 

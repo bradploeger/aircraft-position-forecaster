@@ -6,9 +6,11 @@ Reads feed.json written by adsb_forecaster.py (ADS-B + SWIM forecasts, LADD airc
 already removed) and serves it over HTTP in the same JSON shape as the adsb.lol /
 ADSBExchange v2 API, so existing clients only need a new base URL.
 
-Every response gives positions for the moment of the request (or ?lead= seconds
-later, up to 15 min), interpolated along each aircraft's forecast path, which
-follows its flight-plan route where the forecaster is using one.
+Forecasts come only from FAA data. An aircraft following its FAA (SWIM) flight-plan route
+gets "type": "forecast": its position for the moment of the request (or ?lead= seconds
+later, up to 15 min) along that route, and with ?path=1 its forecast path. Every other
+aircraft gets "type": "observed": its last real position, with "seen_pos" giving how old
+that is (at most 2 min), no path and no forecast block. Nothing is dead-reckoned.
 
 Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
   /v2/lat/{lat}/lon/{lon}/dist/{nm}     aircraft within nm (max 250) of a point
@@ -56,6 +58,7 @@ STALE_FAIL_S = 900          # feed older than this -> 503
 CACHE_TTL_S = 1.0           # identical requests within this window share one response
 CACHE_MAX = 4000
 ARRIVED_GRACE_S = 120        # keep a flight this long after its forecast arrival, then drop it
+OBSERVED_MAX_S = 120         # aircraft without FAA route data: shown at their last real position this long
 
 
 # ----------------------------------------------------------------------------- feed
@@ -76,6 +79,8 @@ class Feed:
         self.lat = self.lon = self.alt = self.sig = np.zeros((0, 1))
         self.age = self.gs = self.trk = self.vr = np.zeros(0)
         self.ground = np.zeros(0, bool)
+        self.fc = np.zeros(0, bool)
+        self.observed_max = OBSERVED_MAX_S
         self.arrive = np.zeros(0)
         self.by_hex, self.by_call, self.by_reg = {}, {}, {}
 
@@ -114,6 +119,9 @@ class Feed:
             self.trk = np.array([a.get("track") or 0 for a in meta], float)
             self.vr = np.array([a.get("vr") or 0 for a in meta], float)
             self.ground = np.array([bool(a.get("ground")) for a in meta])
+            # "fc" (forecast from FAA route data) is new; a feed written before it is treated as all-forecast
+            self.fc = np.array([bool(a.get("fc", True)) for a in meta])
+            self.observed_max = float(doc.get("observed_max", OBSERVED_MAX_S))
             self.arrive = np.array([a["arrive"] if a.get("arrive") is not None else np.inf for a in meta], float)
             self.by_hex, self.by_call, self.by_reg = by_hex, by_call, by_reg
 
@@ -130,6 +138,7 @@ class Feed:
             f = (dt - lv[a]) / (lv[b] - lv[a])
         lerp = lambda X: X[:, a] + (X[:, b] - X[:, a]) * f
         valid = (self.age + dt <= self.max_stale) & (dt <= self.arrive + ARRIVED_GRACE_S)
+        valid &= self.fc | (self.age + dt <= self.observed_max)
         return lerp(self.lat), lerp(self.lon), lerp(self.alt), lerp(self.sig), valid
 
 
@@ -164,8 +173,10 @@ def build(feed: Feed, sel, lead, want_path, center=None):
         ac = []
         for k, i in enumerate(idx):
             m = feed.meta[i]
-            seen = float(feed.age[i] + max(dt, 0))
-            rec = {"hex": m.get("hex"), "type": "forecast", "flight": m.get("flight"),
+            fc = bool(feed.fc[i])
+            # observed aircraft: seen_pos is the true age of the position now (lead doesn't move them)
+            seen = float(feed.age[i] + max(dt if fc else t0 - feed.gen, 0))
+            rec = {"hex": m.get("hex"), "type": "forecast" if fc else "observed", "flight": m.get("flight"),
                    "r": m.get("r"), "t": m.get("t"), "desc": m.get("desc"), "ownOp": m.get("ownOp"),
                    "squawk": m.get("squawk"), "category": m.get("category"), "emergency": m.get("emergency"),
                    "lat": round(float(lat[i]), 5), "lon": round(float(lon[i]), 5),
@@ -173,13 +184,13 @@ def build(feed: Feed, sel, lead, want_path, center=None):
                    "gs": m.get("gs"), "track": m.get("track"), "baro_rate": m.get("vr"),
                    "seen_pos": round(seen, 1), "seen": round(seen, 1),
                    "forecast": {"sigma_nm": round(float(sig[i]), 2), "phase": m.get("phase"),
-                                "route": m.get("route"), "lead_s": lead}}
+                                "route": m.get("route"), "lead_s": lead} if fc else None}
             if m.get("flags"):
                 rec["flags"] = m["flags"]
             if center is not None:
                 rec["dst"] = round(float(dst[k]), 2)
                 rec["dir"] = round(float(dirn[k]), 1)
-            if want_path:
+            if want_path and fc:
                 pts = []
                 for j, ld in enumerate(feed.leads):
                     rel = ld - (t0 - feed.gen)

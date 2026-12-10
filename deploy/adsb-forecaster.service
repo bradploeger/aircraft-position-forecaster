@@ -1,0 +1,15 @@
+[Unit]
+Description=ADS-B forecaster (adsb.lol + FAA SWIM)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=adsb
+WorkingDirectory=/opt/adsb-forecaster
+ExecStart=/opt/adsb-forecaster/venv/bin/python adsb_forecaster.py
+Restart=always
+RestartSec=10
+# Environment=ADSBLOL_API_KEY=...
+
+[Install]
+WantedBy=multi-user.target

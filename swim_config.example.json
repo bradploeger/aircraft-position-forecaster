@@ -1,0 +1,10 @@
+{
+  "host": "tcps://ems2.swim.faa.gov:55443",
+  "vpn": "YOUR_MESSAGE_VPN",
+  "username": "YOUR_SCDS_USERNAME",
+  "password": "YOUR_SCDS_PASSWORD",
+  "queues": {
+    "sfdps": "YOUR_SFDPS_QUEUE",
+    "tfms": "YOUR_TFMS_QUEUE"
+  }
+}

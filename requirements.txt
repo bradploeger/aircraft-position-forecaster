@@ -1,0 +1,4 @@
+numpy
+# Only needed for FAA SWIM:
+solace-pubsubplus
+certifi

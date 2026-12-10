@@ -1,0 +1,1279 @@
+#!/usr/bin/env python3
+"""
+ADS-B position forecaster for the lower 48 (adsb.lol v2 API + optional FAA SWIM).
+
+- Polls adsb.lol 250 NM circles. The polling interval tunes itself (RateController):
+  it speeds up slowly while requests succeed, backs off on HTTP 429, remembers the
+  interval that triggered the 429, and only re-probes faster after a hold period that
+  doubles each time the same limit is hit, so 429s become rare once the limit is found.
+  Never queries the same circle more than once per 20 s.
+- Picks each query greedily: the circle whose refresh removes the most forecast
+  uncertainty right now (busy / maneuvering airspace wins).
+- Dead-reckons each aircraft with ground speed + track (wind included), decaying turn
+  rate, acceleration, and vertical rate capped at the selected/assigned altitude.
+- With SWIM (swim_ingest.py) it also:
+    * follows the filed/cleared route for aircraft conforming to it (turns at fixes),
+    * levels aircraft at their ATC-assigned altitude,
+    * fills gaps with radar-derived positions for flights adsb.lol is not seeing,
+    * A/B-tests route-following against dead reckoning on live data and automatically
+      stops using route-following for any class of traffic where it is worse.
+- Learns error-vs-age curves per flight phase from re-observations.
+- Forecasts are kept for up to MAX_STALE_S (15 min).
+
+Files
+  positions.json         internal: every tracked aircraft + raw fixes + scheduler state
+                         (reloaded at startup to resume tracking)
+  public_positions.json  for SkyTag / public use: LADD aircraft removed, no internal state
+  aircraft_info.json     per-aircraft details keyed by ICAO hex
+  aircraft_db.sqlite     type / registration / LADD flag per airframe (downloaded, refreshed weekly)
+  swim_plans.json        flight plan cache (written by swim_ingest.py)
+
+Requires: Python 3.9+, numpy; for SWIM also solace-pubsubplus.
+Run:  python3 adsb_forecaster.py          (python3 adsb_forecaster.py --help for options)
+adsb.lol: ODbL data, load-based rate limits; set ADSBLOL_API_KEY if a key becomes required.
+"""
+from __future__ import annotations
+import os, io, re, csv, gzip, json, math, time, random, sqlite3, logging, argparse, threading, urllib.request, urllib.error
+from collections import deque
+from dataclasses import dataclass, replace
+import numpy as np
+
+try:
+    import swim_ingest as swim_mod
+except ImportError:          # SWIM module optional
+    swim_mod = None
+
+# ----------------------------------------------------------------------------- config
+API_URL = "https://api.adsb.lol/v2/lat/{lat:.4f}/lon/{lon:.4f}/dist/{r}"
+AIRCRAFT_DB_URL = "https://github.com/wiedehopf/tar1090-db/raw/refs/heads/csv/aircraft.csv.gz"
+CALL_HEX_MAX_AGE_S = 3 * 3600  # callsigns are reused: forget which aircraft flew one after this long
+MAX_VR_FPM = 10000.0           # faster climbs or descents than this are data errors
+LANDED_GRACE_S = 120.0         # keep an aircraft this long after its forecast landing (same as feed_server.py)
+LOST_LOW_S = 90.0              # last seen this low next to an airport: assume it landed after this long
+GROUND_COAST_S = 15.0          # taxiing aircraft are not moved further ahead than this
+MAX_ALT_FT = 51000.0           # forecasts never climb above this (or above the reported altitude, if higher)
+STATE_VERSION = 2
+USER_AGENT = "adsb-forecaster/1.1 (personal, non-commercial)"
+START_INTERVAL_S = 5.0         # initial time between queries; tuned automatically afterwards
+MIN_INTERVAL_S = 1.0           # never faster than this (override with --min-interval)
+MAX_INTERVAL_S = 60.0
+QUERY_JITTER_NM = 3.0          # Gaussian noise (std dev, NM) added to each query point; 0 = off
+TIME_JITTER = 0.15             # Gaussian noise on the wait between queries (fraction of interval); 0 = off
+MIN_REVISIT_S = 20.0           # never the same circle more than once per 20 s
+INFO_SAVE_EVERY_S = 60.0
+FEED_EVERY_S = 5.0             # how often feed.json (for feed_server.py) is rewritten
+FEED_LEADS = (0, 30, 60, 120, 180, 300, 450, 600, 750, 900, 1200, 1500, 1800)   # forecast path points (s after 'generated')
+RADIUS_NM = 250
+MAX_STALE_S = 15 * 60
+PATH_MAX_S = FEED_LEADS[-1]    # forecast paths for display run this far ahead, whatever the age of the last fix
+MAX_POS_AGE_S = 60
+SWIM_PREFER_S = 15.0
+HIST_EVERY_S = 60.0            # keep one past state per minute for forecast scoring           # use a SWIM radar position over ADS-B only if this much newer
+EARTH_NM = 3440.065
+
+COVERAGE_CENTERS = [
+    (46.699, -119.191), (40.726, -121.811), (35.753, -118.852), (47.809, -108.517),
+    (41.429, -112.260), (34.450, -111.383), (42.727, -103.944), (38.365, -103.779),
+    (32.569, -102.932), (47.604, -96.774), (41.962, -95.164), (35.673, -95.146),
+    (29.781, -96.449), (32.587, -88.503), (44.641, -87.458), (39.511, -86.534),
+    (40.185, -78.047), (34.723, -80.351), (28.024, -82.136), (43.908, -71.407),
+]
+HUB_CENTERS = {
+    "NYC": (40.70, -73.95), "CHI": (41.90, -87.80), "ATL": (33.64, -84.43),
+    "DFW": (32.85, -97.00), "DEN": (39.86, -104.67), "LAX": (33.95, -118.20),
+    "SFO": (37.62, -122.20), "SEA": (47.45, -122.31), "PHX": (33.43, -112.01),
+    "LAS": (36.08, -115.15), "SFL": (26.00, -80.20), "MCO": (28.43, -81.31),
+    "WAS": (38.95, -77.20), "BOS": (42.36, -71.01), "IAH": (29.99, -95.34),
+    "MSP": (44.88, -93.22), "DTW": (42.22, -83.36), "CLT": (35.21, -80.95),
+    "PHL": (39.87, -75.24),
+}
+HUB_POINTS = np.array(list(HUB_CENTERS.values()))
+TERMINAL_RADIUS_NM = 40
+
+PHASES = ("ground", "cruise", "climb_desc", "turning", "terminal", "route")
+PRIOR = {
+    "ground":     (0.05, 0.0005, 0.0),
+    "cruise":     (0.20, 0.0020, 4e-6),
+    "climb_desc": (0.30, 0.0040, 1e-5),
+    "turning":    (0.30, 0.0100, 1.5e-5),
+    "terminal":   (0.30, 0.0100, 2e-5),
+    "route":      (0.20, 0.0020, 2e-6),   # en-route, following its flight plan route
+}
+LOST_WEIGHT = 3.0            # value of an untracked aircraft vs. a fully stale track (tuned in simulation)
+TURN_DECAY_S = 45.0
+ACCEL_DECAY_S = 60.0
+STEP_S = 10.0
+
+
+# ----------------------------------------------------------------------------- geometry
+def haversine_nm(lat1, lon1, lat2, lon2):
+    p1, p2 = np.radians(lat1), np.radians(lat2)
+    dp, dl = p2 - p1, np.radians(np.asarray(lon2) - np.asarray(lon1))
+    a = np.sin(dp / 2) ** 2 + np.cos(p1) * np.cos(p2) * np.sin(dl / 2) ** 2
+    return 2 * EARTH_NM * np.arcsin(np.sqrt(np.clip(a, 0, 1)))
+
+
+def destination(lat, lon, brg_deg, dist_nm):
+    p1, l1, b = np.radians(lat), np.radians(lon), np.radians(brg_deg)
+    d = np.asarray(dist_nm) / EARTH_NM
+    p2 = np.arcsin(np.sin(p1) * np.cos(d) + np.cos(p1) * np.sin(d) * np.cos(b))
+    l2 = l1 + np.arctan2(np.sin(b) * np.sin(d) * np.cos(p1), np.cos(d) - np.sin(p1) * np.sin(p2))
+    fb = np.degrees(np.arctan2(np.sin(l2 - l1) * np.cos(p2),
+                               np.cos(p1) * np.sin(p2) - np.sin(p1) * np.cos(p2) * np.cos(l2 - l1)))
+    return np.degrees(p2), (np.degrees(l2) + 540) % 360 - 180, fb % 360
+
+
+def wrap180(x):
+    return (np.asarray(x) + 180.0) % 360.0 - 180.0
+
+
+def bearing(lat1, lon1, lat2, lon2):
+    p1, p2, dl = math.radians(lat1), math.radians(lat2), math.radians(lon2 - lon1)
+    y = math.sin(dl) * math.cos(p2)
+    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return math.degrees(math.atan2(y, x)) % 360
+
+
+# ----------------------------------------------------------------------------- tracks
+@dataclass
+class Track:
+    hex: str                   # ICAO hex, or "~CALLSIGN" for SWIM-only flights
+    t: float
+    lat: float
+    lon: float
+    alt: float
+    gs: float
+    trk: float
+    turn: float = 0.0
+    vr: float = 0.0
+    accel: float = 0.0
+    sel_alt: float = float("nan")
+    on_ground: bool = False
+    flight: str = ""
+    phase: str = "cruise"
+    last_query_t: float = 0.0
+    src: str = "adsb"          # "adsb" or "swim" (radar-derived)
+    route: object = None       # swim_ingest.RoutePath when the aircraft is following its route
+    end: float = math.inf      # forecast time of landing: nothing is forecast to fly past this
+    land: tuple = None         # touchdown (lat, lon, elevation) when lined up with a runway; reached at 'end'
+    hist: list = None          # past states (one per HIST_EVERY_S) used to score long-horizon forecasts
+
+
+def classify(tr: Track) -> str:
+    if tr.on_ground or tr.gs < 50:
+        return "ground"
+    if tr.alt < 18000:
+        if tr.alt < 10000 or haversine_nm(tr.lat, tr.lon, HUB_POINTS[:, 0], HUB_POINTS[:, 1]).min() < TERMINAL_RADIUS_NM:
+            return "terminal"
+    if tr.route is not None:
+        return "route"
+    if abs(tr.turn) > 0.5:
+        return "turning"
+    if abs(tr.vr) > 500:
+        return "climb_desc"
+    return "cruise"
+
+
+def route_class(tr: Track) -> str:
+    return "terminal" if tr.phase == "terminal" else "enroute"
+
+
+def path_distance(gs, accel, h):
+    """NM flown in h seconds starting at gs kt with decaying acceleration accel kt/s."""
+    tau = ACCEL_DECAY_S
+    return (gs * h + accel * tau * (h - tau * (1 - math.exp(-h / tau)))) / 3600.0
+
+
+def predict_many(tracks: list[Track], t_target: np.ndarray):
+    """Predict lat, lon, alt for each track at its own target time (vectorised)."""
+    n = len(tracks)
+    if n == 0:
+        z = np.zeros(0)
+        return z, z, z
+    lat = np.array([t.lat for t in tracks]); lon = np.array([t.lon for t in tracks])
+    alt = np.array([t.alt for t in tracks]); gs = np.array([t.gs for t in tracks])
+    trk = np.array([t.trk for t in tracks]); turn0 = np.array([t.turn for t in tracks])
+    vr = np.array([t.vr for t in tracks]); acc0 = np.array([t.accel for t in tracks])
+    sel = np.array([t.sel_alt for t in tracks]); gnd = np.array([t.on_ground for t in tracks])
+    horizon = np.clip(t_target - np.array([t.t for t in tracks]), 0, MAX_STALE_S + PATH_MAX_S)
+    horizon = np.where(gnd, np.minimum(horizon, GROUND_COAST_S), horizon)
+    turn0 = np.where(gnd, 0, turn0); vr = np.where(gnd, 0, vr)
+    vr = np.where(np.abs(vr) > MAX_VR_FPM, 0, vr)
+    top = np.maximum(alt, MAX_ALT_FT)
+    elapsed = np.zeros(n)
+    while True:
+        dt = np.minimum(STEP_S, horizon - elapsed)
+        live = dt > 1e-6
+        if not live.any():
+            break
+        tm = elapsed + dt / 2                                     # midpoint rates
+        turn = turn0 * np.exp(-tm / TURN_DECAY_S)
+        acc = acc0 * np.exp(-tm / ACCEL_DECAY_S)
+        hdg = trk + turn * dt / 2
+        spd = np.maximum(gs + acc * dt / 2, 0)
+        nlat, nlon, nbrg = destination(lat, lon, hdg, spd * dt / 3600.0)
+        lat = np.where(live, nlat, lat); lon = np.where(live, nlon, lon)
+        # keep great-circle bearing change, plus the commanded turn for the second half step
+        trk = np.where(live, (nbrg + turn * dt / 2) % 360, trk)
+        gs = np.where(live, np.maximum(gs + acc * dt, 0), gs)
+        # vertical: move toward selected altitude if heading that way, never below 0
+        new_alt = alt + vr * dt / 60.0
+        has_sel = ~np.isnan(sel)
+        climb_cap = has_sel & (vr > 0) & (alt <= sel) & (new_alt > sel)
+        desc_cap = has_sel & (vr < 0) & (alt >= sel) & (new_alt < sel)
+        new_alt = np.where(climb_cap | desc_cap, sel, new_alt)
+        vr = np.where(climb_cap | desc_cap, 0, vr)
+        alt = np.where(live, np.clip(new_alt, 0, top), alt)
+        elapsed = elapsed + dt
+    return lat, lon, alt
+
+
+# ----------------------------------------------------------------------------- error model
+class ErrorModel:
+    """Per-phase forecast error vs. age (EWMA of err^2), plus a live A/B comparison of
+    route-following vs. dead reckoning for aircraft that have a usable route."""
+    BIN_S = 30
+    NBINS = MAX_STALE_S // BIN_S + 1
+    MIN_SAMPLES = 30
+    AB_MIN = 100               # samples before the A/B result is trusted
+
+    def __init__(self):
+        self.mse = {p: np.zeros(self.NBINS) for p in PHASES}
+        self.n = {p: np.zeros(self.NBINS) for p in PHASES}
+        # ab[class] = [mse_route, mse_dr, n]   (forecasts at least 60 s old)
+        self.ab = {"enroute": [0.0, 0.0, 0], "terminal": [0.0, 0.0, 0]}
+
+    def prior_sigma(self, phase, age):
+        s0, a, b = PRIOR[phase]
+        return s0 + a * age + b * age ** 2
+
+    def update(self, phase, age, err_nm):
+        i = min(int(age // self.BIN_S), self.NBINS - 1)
+        self.n[phase][i] += 1
+        w = max(1.0 / self.n[phase][i], 0.01)
+        self.mse[phase][i] += w * (err_nm ** 2 - self.mse[phase][i])
+
+    def update_ab(self, cls, err_route, err_dr):
+        a = self.ab[cls]
+        a[2] += 1
+        w = max(1.0 / a[2], 0.002)
+        a[0] += w * (err_route ** 2 - a[0])
+        a[1] += w * (err_dr ** 2 - a[1])
+
+    def route_better(self, cls):
+        r, d, n = self.ab[cls]
+        return n < self.AB_MIN or r <= d * 1.05
+
+    def curve(self, p):
+        """Variance (NM^2) per age bin for phase p: learned where there is enough data,
+        elsewhere the prior scaled to match the learned bins, forced non-decreasing."""
+        centers = (np.arange(self.NBINS) + 0.5) * self.BIN_S
+        prior = self.prior_sigma(p, centers) ** 2
+        ok = self.n[p] >= self.MIN_SAMPLES
+        if ok.any():
+            scale = float(np.sum(self.mse[p][ok] * self.n[p][ok]) / np.sum(prior[ok] * self.n[p][ok]))
+            c = np.where(ok, np.maximum(self.mse[p], 1e-4), prior * scale)
+        else:
+            c = prior
+        return np.maximum.accumulate(c)
+
+    def var(self, phases, ages):
+        out = np.empty(len(ages))
+        bins = np.minimum((np.asarray(ages) // self.BIN_S).astype(int), self.NBINS - 1)
+        for p in PHASES:
+            m = phases == p
+            if m.any():
+                out[m] = self.curve(p)[bins[m]]
+        return out
+
+    def summary(self):
+        rows = []
+        for p in PHASES:
+            for mins in (1, 5, 10, 15):
+                i = min(int(mins * 60 // self.BIN_S), self.NBINS - 1)
+                if self.n[p][i] >= self.MIN_SAMPLES:
+                    rows.append(f"{p}@{mins}m={math.sqrt(self.mse[p][i]):.2f}nm(n={int(self.n[p][i])})")
+        for cls, (r, d, n) in self.ab.items():
+            if n:
+                rows.append(f"A/B {cls}: route {math.sqrt(r):.2f}nm vs DR {math.sqrt(d):.2f}nm (n={n})"
+                            f"{'' if self.route_better(cls) else ' -> route-following OFF'}")
+        return " ".join(rows) or "(not enough re-observations yet)"
+
+    def to_json(self):
+        return {"bins": {p: {"mse": self.mse[p].tolist(), "n": self.n[p].tolist()} for p in PHASES}, "ab": self.ab}
+
+    def from_json(self, d):
+        bins = d.get("bins", d)          # version-1 files stored bins at top level
+        for p, em in bins.items():
+            if p in self.mse and len(em.get("mse", [])) == self.NBINS:
+                self.mse[p] = np.array(em["mse"], float); self.n[p] = np.array(em["n"], float)
+        for k, v in (d.get("ab") or {}).items():
+            if k in self.ab and len(v) == 3:
+                self.ab[k] = [float(v[0]), float(v[1]), int(v[2])]
+
+
+# ----------------------------------------------------------------------------- aircraft database
+class AircraftDB:
+    """Type, registration and LADD/PIA flags for ~650,000 airframes (tar1090-db, the same list adsb.lol uses).
+    Covers aircraft that SWIM reports but adsb.lol hasn't shown us. Downloaded in the background, refreshed
+    weekly, and kept in a small SQLite file so it takes almost no memory."""
+    def __init__(self, path="aircraft_db.sqlite", url=AIRCRAFT_DB_URL):
+        self.path, self.url = path, url
+        self.con = None
+        self.cache: dict = {}
+        self.worker = None
+        self.next_try = 0.0
+        self._open()
+
+    def _open(self):
+        if os.path.exists(self.path):
+            try:
+                self.con = sqlite3.connect(self.path, check_same_thread=False)
+                n = self.con.execute("SELECT COUNT(*) FROM ac").fetchone()[0]
+                logging.info("aircraft database: %d aircraft", n)
+            except sqlite3.Error as e:
+                logging.warning("aircraft database unreadable (%s), downloading again", e)
+                self.close()
+                try:
+                    os.remove(self.path)
+                except OSError:
+                    pass
+        self.cache.clear()
+
+    def close(self):
+        if self.con is not None:
+            self.con.close()
+            self.con = None
+
+    def build(self, raw: bytes):
+        """Turn the downloaded aircraft.csv.gz into <path>.new."""
+        new = self.path + ".new"
+        if os.path.exists(new):
+            os.remove(new)
+        con = sqlite3.connect(new)
+        con.execute("CREATE TABLE ac (hex TEXT PRIMARY KEY, r TEXT, t TEXT, flags INTEGER, rkey TEXT) WITHOUT ROWID")
+
+        def rows():
+            with gzip.open(io.BytesIO(raw), "rt", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    c = line.rstrip("\r\n").split(";")
+                    if len(c) < 4 or len(c[0]) != 6:
+                        continue
+                    fl = sum(1 << i for i, x in enumerate(c[3][:4]) if x == "1")   # military, interesting, PIA, LADD
+                    if c[1] or c[2] or fl:
+                        yield c[0].lower(), c[1] or None, c[2] or None, fl, c[1].replace("-", "").upper() or None
+        con.executemany("INSERT OR REPLACE INTO ac VALUES (?,?,?,?,?)", rows())
+        con.execute("CREATE INDEX rk ON ac (rkey)")
+        con.commit()
+        n = con.execute("SELECT COUNT(*) FROM ac").fetchone()[0]
+        con.close()
+        if n < 100000:
+            os.remove(new)
+            raise ValueError(f"only {n} aircraft in the download")
+
+    def _refresh(self):
+        try:
+            req = urllib.request.Request(self.url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=120) as r:
+                self.build(r.read())
+        except Exception as e:
+            logging.warning("aircraft database download failed (%s); trying again in an hour", e)
+
+    def housekeeping(self, now):
+        if self.worker is not None:
+            if self.worker.is_alive():
+                return
+            self.worker = None
+            if os.path.exists(self.path + ".new"):
+                self.close()
+                os.replace(self.path + ".new", self.path)
+                self._open()
+        if now < self.next_try:
+            return
+        self.next_try = now + 3600
+        if self.con is None or time.time() - os.path.getmtime(self.path) > 7 * 86400:
+            self.worker = threading.Thread(target=self._refresh, daemon=True)
+            self.worker.start()
+
+    def _get(self, col, key):
+        if self.con is None or not key:
+            return None
+        k = (col, key)
+        if k not in self.cache:
+            if len(self.cache) > 50000:
+                self.cache.clear()
+            row = self.con.execute(f"SELECT hex, r, t, flags FROM ac WHERE {col} = ?", (key,)).fetchone()
+            self.cache[k] = {"hex": row[0], "r": row[1], "t": row[2], "dbFlags": row[3]} if row else None
+        return self.cache[k]
+
+    def by_hex(self, hx):
+        return self._get("hex", hx)
+
+    def by_reg(self, reg):
+        return self._get("rkey", reg.replace("-", "").upper())
+
+
+# ----------------------------------------------------------------------------- runways
+class Runways:
+    """Runway ends from the NASR files, used to work out when an aircraft lands."""
+    def __init__(self, folder="nasr"):
+        ends, elev = {}, {}
+        for fn in ("APT_BASE.csv", "APT_RWY_END.csv"):
+            path = next((os.path.join(d, fn) for d, _, fs in os.walk(folder) if fn in fs), None)
+            if path is None:
+                continue
+            with open(path, newline="", encoding="utf-8", errors="replace") as f:
+                for r in csv.DictReader(f):
+                    try:
+                        if fn == "APT_BASE.csv":
+                            elev[r["SITE_NO"]] = float(r["ELEV"])
+                        else:
+                            el = float(r["RWY_END_ELEV"] or elev.get(r["SITE_NO"], "x"))
+                            ends.setdefault((r["SITE_NO"], r["RWY_ID"]), []).append(
+                                (r["ARPT_ID"], float(r["LAT_DECIMAL"]), float(r["LONG_DECIMAL"]), el))
+                    except (KeyError, ValueError):
+                        continue
+        rows = []
+        for pair in ends.values():
+            if len(pair) == 2:
+                for a, b in (pair, pair[::-1]):
+                    rows.append((a[0], a[1], a[2], a[3], bearing(a[1], a[2], b[1], b[2]),
+                                 float(haversine_nm(a[1], a[2], b[1], b[2]))))
+        self.apt = np.array([r[0] for r in rows])
+        self.lat, self.lon, self.elev, self.brg, self.len = (np.array([r[k] for r in rows], float) for k in range(1, 6))
+        if rows:
+            logging.info("runways: %d runway ends", len(rows))
+        else:
+            logging.warning("no runway data (APT_RWY_END.csv) in %r: landings can't be forecast", folder)
+
+    def nearby(self, lat, lon, nm):
+        """(indices, north nm, east nm) of runway ends within nm, measured from the aircraft."""
+        i = np.nonzero(np.abs(self.lat - lat) < nm / 60.0)[0]
+        n = (self.lat[i] - lat) * 60.0
+        e = (self.lon[i] - lon) * 60.0 * math.cos(math.radians(lat))
+        k = np.hypot(n, e) < nm
+        return i[k], n[k], e[k]
+
+
+def forecast_landing(tr: Track, rw: Runways, dep="", arr=""):
+    """Set tr.end / tr.land: when, and if it is lined up with a runway where, the aircraft should land."""
+    tr.end, tr.land = math.inf, None
+    if tr.on_ground or tr.vr > 300 or not len(rw.lat):
+        return
+    dep, arr = (x[1:] if len(x) == 4 and x[0] == "K" else x for x in (dep or "", arr or ""))
+    i, n, e = rw.nearby(tr.lat, tr.lon, 30.0)
+    if not len(i):
+        return
+    if dep and dep != arr:                                 # taking off from here, not landing
+        k = rw.apt[i] != dep
+        i, n, e = i[k], n[k], e[k]
+        if not len(i):
+            return
+    dist = np.hypot(n, e)
+    hgt = tr.alt - rw.elev[i]
+    gs = max(tr.gs, 40.0)
+    # 1. On final approach or over the runway: aligned, close to the centerline, near or below a normal glide path
+    b = np.radians(rw.brg[i])
+    along = n * np.cos(b) + e * np.sin(b)                  # nm to the threshold (negative = past it)
+    cross = np.abs(e * np.cos(b) - n * np.sin(b))
+    ok = ((np.abs(wrap180(rw.brg[i] - tr.trk)) < 12) & (along < 12) & (along > -rw.len[i] - 0.3)
+          & (cross < 0.25 + 0.04 * np.maximum(along, 0)) & (hgt < 600 + 380 * np.maximum(along, 0)) & (tr.gs < 230))
+    if arr:                                                # passing over some other airport's runway
+        ok &= (rw.apt[i] == arr) | (hgt < 300)
+    if ok.any():
+        j = np.nonzero(ok)[0]
+        k = j[np.argmin(cross[j] + (rw.apt[i[j]] != arr) * 1.0)]
+        r = i[k]
+        touch = max(0.15, min(rw.len[r], 0.2 - along[k] if along[k] < 0 else 0.15))    # nm beyond the threshold
+        la, lo, _ = destination(rw.lat[r], rw.lon[r], rw.brg[r], touch)
+        tr.land = (float(la), float(lo), float(rw.elev[r]))
+        tr.end = tr.t + max(along[k] + touch, 0.0) / gs * 3600
+        return
+    ends = []
+    # 2. Very low next to an airport: if nothing more is heard, it landed
+    if ((dist < 4) & (hgt < 1200)).any():
+        ends.append(LOST_LOW_S)
+    near = int(np.argmin(dist))
+    home = np.nonzero(rw.apt[i] == arr)[0] if arr else []
+    # 3. Close to its destination and not climbing: allow for a normal pattern, then it's down
+    if len(home):
+        k = home[np.argmin(dist[home])]
+        near = int(k)
+        if hgt[k] < 8000:
+            ends.append(dist[k] * 1.6 / gs * 3600 + 240)
+    # 4. A descent ends at the ground (unless it levels off first)
+    el = rw.elev[i[near]]
+    if tr.vr < -200 and not (el + 300 < tr.sel_alt < tr.alt):
+        ends.append(max(tr.alt - el, 0) / -tr.vr * 60)
+    if ends:
+        tr.end = tr.t + float(min(ends))
+
+
+N_NUMBER = re.compile(r"N[1-9][0-9]{0,4}[A-Z]{0,2}")
+AIRLINE_CALL = re.compile(r"[A-Z]{3}[0-9][0-9A-Z]{0,4}")
+
+
+def sane_vr(vr, limit=MAX_VR_FPM):
+    """Vertical rates no aircraft holds are data glitches: treat as level."""
+    return float(vr) if abs(vr) <= limit else 0.0
+
+
+# ----------------------------------------------------------------------------- aircraft info
+class AircraftInfo:
+    """Per-aircraft details keyed by ICAO hex, merged from every API response."""
+    # Mostly-static identity fields: keep the latest non-empty value.
+    STATIC = ("r", "t", "desc", "ownOp", "year", "category", "dbFlags")
+    # Changing fields: keep the latest value as reported.
+    DYNAMIC = ("flight", "squawk", "emergency", "type", "version", "nic", "nac_p", "nac_v", "sil", "sil_type",
+               "gva", "sda", "nic_baro", "rc", "alert", "spi", "nav_qnh", "nav_altitude_mcp", "nav_altitude_fms",
+               "nav_heading", "nav_modes", "mach", "ias", "tas", "oat", "tat", "wd", "ws", "roll",
+               "mag_heading", "true_heading", "alt_baro", "alt_geom", "gs", "track", "baro_rate", "geom_rate",
+               "lat", "lon", "rssi", "messages", "mlat", "tisb")
+    HISTORY = ("flight", "squawk")   # keep the last few distinct values with first-seen times
+    HISTORY_LEN = 10
+    FLAG_BITS = {1: "military", 2: "interesting", 4: "pia", 8: "ladd"}
+
+    def __init__(self):
+        self.db: dict[str, dict] = {}
+
+    @classmethod
+    def flag_names(cls, flags):
+        return [n for b, n in cls.FLAG_BITS.items() if flags and int(flags) & b] or None
+
+    def get(self, hx):
+        return self.db.get(hx, {})
+
+    def update(self, hx, a: dict, t: float):
+        rec = self.db.get(hx)
+        if rec is None:
+            rec = self.db[hx] = {"first_seen": t, "history": {}}
+        rec["last_seen"] = t
+        for k in self.STATIC:
+            v = a.get(k)
+            if v not in (None, "", []):
+                rec[k] = v.strip() if isinstance(v, str) else v
+        for k in self.DYNAMIC:
+            if k in a:
+                v = a[k]
+                rec[k] = v.strip() if isinstance(v, str) else v
+        for k in self.HISTORY:
+            v = a.get(k)
+            v = v.strip() if isinstance(v, str) else v
+            if v:
+                h = rec["history"].setdefault(k, [])
+                if not h or h[-1][0] != v:
+                    h.append([v, t])
+                    del h[:-self.HISTORY_LEN]
+
+    def load(self, path):
+        try:
+            with open(path) as f:
+                self.db = json.load(f).get("aircraft", {})
+            logging.info("loaded info for %d aircraft from %s", len(self.db), path)
+        except FileNotFoundError:
+            pass
+        except (OSError, json.JSONDecodeError) as e:
+            logging.warning("could not read %s (%s); starting with empty aircraft info", path, e)
+
+    def save(self, path):
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"generated": time.time(), "count": len(self.db), "aircraft": self.db}, f, separators=(",", ":"))
+        os.replace(tmp, path)
+
+
+
+# ----------------------------------------------------------------------------- polling rate
+class RateController:
+    """Finds the fastest polling interval the API tolerates while keeping 429s rare.
+
+    - Success: every PROBE_EVERY successes, shorten the interval 5% (probe faster).
+      If the interval is far above the known-safe level (e.g. after a block), shrink
+      20% every 5 successes instead, so it recovers in minutes rather than hours.
+    - First 429 after a success, at a normal polling rate: that is the rate limit.
+      Lengthen the interval 1.5x, remember the failing interval ("bad"), and don't
+      probe below 1.15 x bad for a hold period. Hitting the same limit again doubles
+      the hold (10 min -> 20 -> ... up to 8 h), so re-checks become rare.
+    - Repeated 429s, or a 429 while already polling slowly (>= BLOCK_S): the API is
+      temporarily blocking us, not rate-limiting us. Pause with exponential backoff
+      (30 s, 60 s, ... up to 15 min) and leave the rate-limit estimate untouched.
+    - Honors Retry-After when the server sends it.
+    """
+    PROBE_EVERY = 20
+    HOLD_START_S = 600.0
+    HOLD_MAX_S = 8 * 3600.0
+    BLOCK_S = 20.0
+    BLOCK_PAUSE_MAX_S = 900.0
+
+    def __init__(self, start=START_INTERVAL_S, floor=MIN_INTERVAL_S, ceiling=MAX_INTERVAL_S):
+        self.interval, self.floor, self.ceiling = start, floor, ceiling
+        self.bad = None
+        self.bad_until = 0.0
+        self.hold = self.HOLD_START_S
+        self.streak = 0
+        self.pause_until = 0.0
+        self.last_ok = True
+        self.blocked_n = 0
+        self.hist = deque(maxlen=2000)     # (time, was_429)
+
+    def safe_floor(self, now):
+        if self.bad is not None and now < self.bad_until:
+            return max(self.floor, self.bad * 1.15)
+        return self.floor
+
+    def ok(self, now):
+        self.hist.append((now, 0))
+        self.last_ok = True
+        self.blocked_n = 0
+        self.streak += 1
+        fl = self.safe_floor(now)
+        known = max(self.floor, self.bad * 1.15 if self.bad is not None else START_INTERVAL_S)
+        fast = self.interval > 2 * known        # far slower than any rate we know works: catch up quickly
+        if self.streak >= (5 if fast else self.PROBE_EVERY):
+            self.streak = 0
+            new = self.interval * (0.8 if fast else 0.95)
+            self.interval = max(new, min(self.interval, fl))
+
+    def throttled(self, now, retry_after=None):
+        self.hist.append((now, 1))
+        self.streak = 0
+        if self.last_ok and self.interval < self.BLOCK_S:
+            # a genuine rate-limit observation
+            if self.bad is not None and abs(self.interval - self.bad) <= 0.3 * self.bad:
+                self.hold = min(self.hold * 2, self.HOLD_MAX_S)
+            else:
+                self.hold = self.HOLD_START_S
+            self.bad = self.interval
+            self.bad_until = now + self.hold
+            self.interval = min(self.ceiling, self.interval * 1.5)
+            self.pause_until = now + (retry_after if retry_after else 2 * self.interval)
+        else:
+            # temporarily blocked: back off the pause, keep the rate estimate
+            self.blocked_n += 1
+            pause = min(30.0 * 2 ** (self.blocked_n - 1), self.BLOCK_PAUSE_MAX_S)
+            self.pause_until = now + max(pause, retry_after or 0)
+        self.last_ok = False
+
+    def server_error(self, now):
+        self.streak = 0
+        self.pause_until = now + 30
+
+    def rate_429(self, now, window=3600):
+        h = [x for t, x in self.hist if now - t <= window]
+        return (sum(h) / len(h)) if h else 0.0
+
+    def status(self, now):
+        s = (f"interval {self.interval:.2f}s ({60 / self.interval:.1f}/min), "
+             f"429 rate last hour {100 * self.rate_429(now):.2f}%")
+        if self.bad is not None:
+            left = max(0.0, self.bad_until - now)
+            s += (f", rate limit seen at {self.bad:.2f}s (won't go below {self.bad * 1.15:.2f}s for "
+                  f"{left / 60:.0f} more min)" if left else f", last limit seen at {self.bad:.2f}s (hold expired)")
+        if self.blocked_n:
+            s += f", BLOCKED: {self.blocked_n} consecutive 429s, next try in {max(0, self.pause_until - now):.0f}s"
+        return s
+
+    def to_json(self):
+        return {"interval": self.interval, "bad": self.bad, "bad_until": self.bad_until, "hold": self.hold}
+
+    def from_json(self, d):
+        self.interval = min(max(float(d.get("interval", self.interval)), self.floor), self.ceiling)
+        self.bad = d.get("bad")
+        self.bad_until = float(d.get("bad_until", 0))
+        self.hold = float(d.get("hold", self.HOLD_START_S))
+        if self.bad is not None and self.bad >= self.BLOCK_S:
+            # saved by the earlier version during a block: not a real rate limit, discard it
+            self.bad, self.bad_until, self.hold = None, 0.0, self.HOLD_START_S
+        if self.bad is None and self.interval > START_INTERVAL_S:
+            self.interval = START_INTERVAL_S
+
+
+# ----------------------------------------------------------------------------- forecaster
+@dataclass
+class Candidate:
+    name: str
+    lat: float
+    lon: float
+    last_t: float = -1e9
+    new_rate: float = 0.02
+    last_attempt: float = -1e9
+    expected: float = -1.0
+
+
+class Forecaster:
+    def __init__(self, fetch=None, clock=time.time, swim=None, min_interval=MIN_INTERVAL_S):
+        self.tracks: dict[str, Track] = {}
+        self.err = ErrorModel()
+        self.clock = clock
+        self.fetch = fetch or self._fetch_http
+        self.cands = [Candidate(f"C{i+1}", la, lo) for i, (la, lo) in enumerate(COVERAGE_CENTERS)]
+        self.cands += [Candidate(k, la, lo) for k, (la, lo) in HUB_CENTERS.items()]
+        self.rate = RateController(floor=min_interval)
+        self.info = AircraftInfo()
+        self.swim = swim                       # swim_ingest.SwimFusion or None
+        self.call_hex: dict[str, tuple] = {}   # callsign -> (hex, time), learned from ADS-B
+        self.db = None                         # AircraftDB, set by run()
+        self.runways = Runways(swim.cfg["nasr_dir"] if swim is not None else "nasr")
+        self.query_jitter_nm = QUERY_JITTER_NM
+        self.time_jitter = TIME_JITTER
+
+    # -- identity
+    def hex_for(self, callsign, now):
+        """Aircraft flying a callsign, when SWIM doesn't give its address."""
+        hx, t = self.call_hex.get(callsign, (None, 0))
+        if hx and now - t <= CALL_HEX_MAX_AGE_S:
+            return hx
+        if self.db is not None and N_NUMBER.fullmatch(callsign):       # the callsign is the registration
+            rec = self.db.by_reg(callsign)
+            return rec["hex"] if rec else None
+        return None
+
+    def identity(self, tr: Track) -> dict:
+        """What we know about the airframe: live ADS-B details, then the aircraft database, then the flight plan."""
+        inf = self.info.get(tr.hex)
+        swim_only = tr.hex.startswith("~")
+        rec = self.db.by_hex(tr.hex) if self.db is not None and not swim_only else None
+        out = dict(inf)
+        if rec:
+            out["r"], out["t"] = inf.get("r") or rec["r"], inf.get("t") or rec["t"]
+            out["dbFlags"] = int(inf.get("dbFlags") or 0) | rec["dbFlags"]
+        out["known"] = bool(rec or inf.get("r") or inf.get("t"))
+        if not out.get("t") and self.swim is not None:
+            fp = self.swim.plan_for(None if swim_only else tr.hex, tr.flight)
+            if fp is not None and fp.actype:
+                out["t"] = fp.actype
+        if inf and tr.t - inf.get("last_seen", 0) > 900:      # squawk etc. from an earlier flight
+            for k in ("squawk", "emergency"):
+                out.pop(k, None)
+        return out
+
+    # -- API
+    def _fetch_http(self, lat, lon):
+        url = API_URL.format(lat=lat, lon=lon, r=RADIUS_NM)
+        headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+        if os.environ.get("ADSBLOL_API_KEY"):
+            headers["api-key"] = os.environ["ADSBLOL_API_KEY"]
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read().decode())
+
+    # -- prediction (dead reckoning + route following)
+    def use_route(self, tr: Track) -> bool:
+        return tr.route is not None and self.err.route_better(route_class(tr))
+
+    def predict(self, trs, t_target, force=None):
+        """force=None: best method per aircraft; 'dr' or 'route' to force one (for A/B)."""
+        lat, lon, alt = predict_many(trs, t_target)
+        if force == "dr":
+            return lat, lon, alt
+        for i, tr in enumerate(trs):
+            if tr.route is None or (force is None and not self.use_route(tr)):
+                continue
+            h = float(np.clip(t_target[i] - tr.t, 0, MAX_STALE_S + PATH_MAX_S))
+            lat[i], lon[i] = swim_mod.along_path(tr.route, path_distance(tr.gs, tr.accel, h))
+        for i, tr in enumerate(trs):
+            if tr.land is not None:                        # down the glide path, then stop on the runway
+                f = min(1.0, max(0.0, (t_target[i] - tr.t) / max(tr.end - tr.t, 1e-3)))
+                lat[i], lon[i], alt[i] = (a + (b - a) * f for a, b in zip((tr.lat, tr.lon, tr.alt), tr.land))
+        return lat, lon, alt
+
+    # -- scheduling
+    def choose_query(self, now: float):
+        trs = list(self.tracks.values())
+        clat = np.array([c.lat for c in self.cands]); clon = np.array([c.lon for c in self.cands])
+        gain = np.zeros(len(self.cands))
+        inside = np.zeros(len(self.cands))
+        if trs:
+            plat, plon, _ = self.predict(trs, np.full(len(trs), now))
+            ages = np.array([now - t.t for t in trs])
+            phases = np.array([t.phase for t in trs])
+            g = np.maximum(self.err.var(phases, ages) - self.err.var(phases, np.full(len(trs), 5.0)), 0)
+            d = haversine_nm(plat[None, :], plon[None, :], clat[:, None], clon[:, None])
+            within = d < RADIUS_NM - 5
+            gain = within @ g
+            inside = within.sum(1)
+        # an untracked aircraft is worth as much as a track that has gone the full stale time
+        # (uses the learned error curve once there is enough data, so the two stay comparable)
+        lost_var = float(self.err.var(np.array(["cruise"]), np.array([float(MAX_STALE_S)]))[0]) * LOST_WEIGHT
+        since = np.array([min(now - c.last_t, MAX_STALE_S) for c in self.cands])
+        rates = np.array([c.new_rate for c in self.cands])
+        expected = np.array([c.expected if c.expected >= 0 else 300.0 for c in self.cands])
+        gain = gain + (np.maximum(expected - inside, 0) + rates * since) * lost_var
+        gain = gain * (1 + 1e-6 * np.random.rand(len(gain)))
+        recent = np.array([now - c.last_attempt < MIN_REVISIT_S for c in self.cands])
+        gain[recent] = -np.inf
+        if np.all(recent):
+            return None
+        return self.cands[int(np.argmax(gain))]
+
+    # -- SWIM helpers
+    def _attach_route(self, tr: Track):
+        """Connect a new fix to its flight plan: route, assigned altitude and expected landing."""
+        fp = self._attach_plan(tr)
+        forecast_landing(tr, self.runways, fp.dep if fp else "", fp.arr if fp else "")
+
+    def _attach_plan(self, tr: Track):
+        if self.swim is None or swim_mod is None:
+            return None
+        fp = self.swim.plan_for(None if tr.hex.startswith("~") else tr.hex, tr.flight)
+        if fp is None:
+            return None
+        if math.isnan(tr.sel_alt) and fp.assigned_alt:
+            tr.sel_alt = float(fp.assigned_alt)
+        if not fp.hex and not tr.hex.startswith("~"):
+            self.swim.store.upsert(fp.callsign, hex=tr.hex)
+        tr.route = self.swim.path_for_plan(fp, tr.lat, tr.lon, tr.trk, tr.on_ground)
+        return fp
+
+    def merge_swim(self, now):
+        """Use radar-derived SWIM positions for flights whose ADS-B data is older."""
+        if self.swim is None:
+            return 0
+        n = 0
+        samples = []
+        for fp in self.swim.store.recent_positions(now):
+            hx = fp.hex or self.hex_for(fp.callsign, now)
+            key = hx if hx else "~" + fp.callsign
+            old = self.tracks.get(key)
+            if hx:
+                anon = self.tracks.pop("~" + fp.callsign, None)     # same flight, tracked before we knew its address
+                old = old or anon
+            if old is not None and fp.pos_t <= old.t + (SWIM_PREFER_S if old.src == "adsb" else 1):
+                continue                                   # keep the (more accurate) ADS-B fix
+            trk = fp.pos_trk
+            if trk is None and old is not None and fp.pos_t - old.t > 5:
+                trk = bearing(old.lat, old.lon, fp.pos_lat, fp.pos_lon)
+            gs = fp.pos_gs if fp.pos_gs is not None else (old.gs if old else None)
+            if trk is None or gs is None:
+                continue
+            alt = fp.pos_alt if fp.pos_alt is not None else (old.alt if old else 0.0)
+            vr = self._swim_vr(old, fp)
+            tr = Track(key, fp.pos_t, fp.pos_lat, fp.pos_lon, alt, gs, trk, 0.0, vr, 0.0,
+                       float(fp.assigned_alt) if fp.assigned_alt else float("nan"), False,
+                       fp.callsign, last_query_t=now, src="swim")
+            self._attach_route(tr)
+            tr.phase = classify(tr)
+            self._carry_hist(old, tr, samples)
+            self.tracks[key] = tr
+            n += 1
+        self._learn(samples)
+        return n
+
+    @staticmethod
+    def _swim_vr(old, fp):
+        """Vertical rate from radar altitudes. They come in 100 ft steps every ~12 s, so one step between two
+        reports would look like 500 ft/min: compare over at least 20 s, and ignore a single step."""
+        if old is None or fp.pos_alt is None or old.on_ground:
+            return 0.0
+        dt = fp.pos_t - old.t
+        if old.src == "swim" and dt >= 10 and abs(fp.pos_alt - old.alt) < 50:
+            return 0.0                                     # levelled off
+        refs = [old] + list(reversed(old.hist or []))
+        ref = next((h for h in refs if 20 <= fp.pos_t - h.t <= 150 and not h.on_ground), None)
+        if ref is None:
+            return sane_vr(old.vr) if dt <= 150 else 0.0
+        d = fp.pos_alt - ref.alt
+        return sane_vr(d / (fp.pos_t - ref.t) * 60) if abs(d) > 100 else 0.0
+
+    # -- learning from re-observations
+    def _carry_hist(self, old, tr, samples):
+        """Queue (past_state, new_fix) pairs for scoring and update tr's state history.
+        Short ages come from the previous fix; long ages from the once-a-minute history,
+        so 5-15 min forecast skill is measured even when positions arrive every few seconds."""
+        if old is None:
+            tr.hist = [replace(tr, hist=None)]
+            return
+        hist = [h for h in (old.hist or []) if tr.t - h.t <= MAX_STALE_S]
+        if 10 <= tr.t - old.t < HIST_EVERY_S:
+            samples.append((old, tr))
+        if not hist or tr.t - hist[-1].t >= HIST_EVERY_S:
+            samples.extend((h, tr) for h in hist if tr.t - h.t >= 10)
+            hist.append(replace(tr, hist=None))
+        tr.hist = hist
+
+    def _learn(self, samples):
+        if not samples:
+            return
+        olds = [o for o, _ in samples]
+        tt = np.array([n.t for _, n in samples])
+        tlat = np.array([n.lat for _, n in samples]); tlon = np.array([n.lon for _, n in samples])
+        plat, plon, _ = self.predict(olds, tt)
+        errs = haversine_nm(plat, plon, tlat, tlon)
+        for o, t1, e in zip(olds, tt, errs):
+            self.err.update(o.phase, t1 - o.t, float(e))
+        # A/B: for states that had a route, score both methods on the same truth
+        idx = [i for i, o in enumerate(olds) if o.route is not None and tt[i] - o.t >= 60]
+        if idx:
+            sub = [olds[i] for i in idx]
+            ra, ro, _ = self.predict(sub, tt[idx], force="route")
+            da, do, _ = self.predict(sub, tt[idx], force="dr")
+            er = haversine_nm(ra, ro, tlat[idx], tlon[idx]); ed = haversine_nm(da, do, tlat[idx], tlon[idx])
+            for o, a1, b1 in zip(sub, er, ed):
+                self.err.update_ab(route_class(o), float(a1), float(b1))
+
+    # -- ingest
+    def ingest(self, cand: Candidate, data: dict, now: float):
+        t_now = data.get("now", now * 1000) / 1000.0
+        ac = data.get("ac") or []
+        new = 0
+        to_learn = []
+        updated = []
+        for a in ac:
+            hx = a.get("hex")
+            if hx:
+                self.info.update(hx, a, t_now)
+            flight = (a.get("flight") or "").strip().upper()
+            if hx and flight:
+                self.call_hex[flight] = (hx, t_now)
+                self.tracks.pop("~" + flight, None)        # SWIM-only placeholder now seen on ADS-B
+            lat, lon = a.get("lat"), a.get("lon")
+            seen_pos = a.get("seen_pos")
+            if not hx or lat is None or lon is None or seen_pos is None or seen_pos > MAX_POS_AGE_S:
+                continue
+            t_fix = t_now - float(seen_pos)
+            old = self.tracks.get(hx)
+            # ADS-B is more accurate than radar-derived SWIM positions: it replaces a SWIM fix
+            # unless that fix is more than SWIM_PREFER_S newer.
+            if old is not None and (t_fix <= old.t + 0.5 if old.src == "adsb" else t_fix < old.t - SWIM_PREFER_S):
+                old.last_query_t = t_now
+                continue
+            alt_raw = a.get("alt_baro", a.get("alt_geom"))
+            on_ground = alt_raw == "ground"
+            alt = 0.0 if on_ground else float(alt_raw) if alt_raw is not None else old.alt if old else 0.0
+            gs, trk = a.get("gs"), a.get("track", a.get("true_heading"))
+            if gs is None or trk is None:
+                if old is None:
+                    continue
+                dtt = max(t_fix - old.t, 1)
+                gs = float(haversine_nm(old.lat, old.lon, lat, lon)) / dtt * 3600
+                trk = bearing(old.lat, old.lon, lat, lon)
+            vr = sane_vr(a.get("geom_rate", a.get("baro_rate")) or 0.0)
+            sel = a.get("nav_altitude_fms", a.get("nav_altitude_mcp"))
+            turn = a.get("track_rate")
+            accel = 0.0
+            if old is not None and 5 <= t_fix - old.t <= 120:
+                dtt = t_fix - old.t
+                if turn is None:
+                    turn = float(wrap180(float(trk) - old.trk)) / dtt
+                accel = float(np.clip((float(gs) - old.gs) / dtt, -3, 3))
+            turn = float(np.clip(turn or 0.0, -6, 6))
+            tr = Track(hx, t_fix, float(lat), float(lon), alt, float(gs), float(trk), turn, float(vr),
+                       accel, float(sel) if sel is not None else float("nan"), on_ground, flight,
+                       last_query_t=t_now)
+            self._attach_route(tr)
+            tr.phase = classify(tr)
+            if old is None:
+                new += 1
+            self._carry_hist(old, tr, to_learn)
+            updated.append(tr)
+        self._learn(to_learn)
+        for tr in updated:
+            self.tracks[tr.hex] = tr
+        if cand.last_t > 0:
+            interval = max(min(now - cand.last_t, MAX_STALE_S), MIN_REVISIT_S)
+            cand.new_rate += 0.3 * (new / interval - cand.new_rate)
+        cand.expected = len(ac) if cand.expected < 0 else cand.expected + 0.5 * (len(ac) - cand.expected)
+        cand.last_t = now
+        return len(ac), new
+
+    def expire(self, now):
+        for hx in [h for h, t in self.tracks.items() if now - t.t > MAX_STALE_S or now > t.end + LANDED_GRACE_S]:
+            del self.tracks[hx]
+
+    # -- reporting
+    def snapshot(self, now, lead_s: float = 0.0):
+        trs = list(self.tracks.values())
+        if not trs:
+            return []
+        t = now + lead_s
+        plat, plon, palt = self.predict(trs, np.full(len(trs), t))
+        ages = np.array([t - x.t for x in trs])
+        sig = np.sqrt(self.err.var(np.array([x.phase for x in trs]), ages))
+        out = []
+        for x, la, lo, al, ag, s in zip(trs, plat, plon, palt, ages, sig):
+            if ag > MAX_STALE_S or t > x.end + LANDED_GRACE_S:
+                continue
+            inf = self.identity(x)
+            out.append({"hex": None if x.hex.startswith("~") else x.hex, "flight": x.flight,
+                        "type": inf.get("t"), "reg": inf.get("r"), "squawk": inf.get("squawk"),
+                        "flags": AircraftInfo.flag_names(inf.get("dbFlags")), "known": inf["known"],
+                        "lat": round(float(la), 5), "lon": round(float(lo), 5),
+                        "alt_ft": int(al), "gs_kt": round(x.gs), "track": round(x.trk, 1),
+                        "phase": x.phase, "age_s": round(float(ag), 1), "sigma_nm": round(float(s), 2),
+                        "route_following": bool(self.use_route(x)), "source": x.src,
+                        "fix": {"key": x.hex, "t": x.t, "lat": x.lat, "lon": x.lon, "alt": x.alt, "gs": x.gs,
+                                "trk": x.trk, "turn": x.turn, "vr": x.vr, "accel": x.accel,
+                                "sel_alt": None if math.isnan(x.sel_alt) else x.sel_alt,
+                                "on_ground": x.on_ground, "src": x.src}})
+        return out
+
+    def blocked(self, rec) -> bool:
+        """LADD aircraft must not be displayed or distributed."""
+        flags = rec.get("flags") or []
+        if "ladd" in flags:
+            return True
+        # Not in any aircraft list, so its LADD status can't be checked: show airline flights only.
+        if not rec.get("known", True) and not AIRLINE_CALL.fullmatch((rec.get("flight") or "").strip()):
+            return True
+        ladd = self.swim.ladd if self.swim is not None else None
+        return bool(ladd and ladd.blocked(rec.get("reg"), rec.get("flight")))
+
+    def public_snapshot(self, snap):
+        pub = []
+        for r in snap:
+            if self.blocked(r):
+                continue
+            q = {k: v for k, v in r.items() if k not in ("fix", "source", "known")}
+            pub.append(q)
+        return pub
+
+    def feed(self, now):
+        """Public traffic feed: LADD aircraft removed, each aircraft with a forecast path
+        sampled at FEED_LEADS so feed_server.py can answer for any time in the next 15 min
+        and draw paths up to 30 min ahead."""
+        trs = []
+        recs = []
+        for tr in self.tracks.values():
+            if now - tr.t > MAX_STALE_S or now > tr.end + LANDED_GRACE_S:
+                continue
+            inf = self.identity(tr)
+            flags = AircraftInfo.flag_names(inf.get("dbFlags"))
+            rec = {"reg": inf.get("r"), "flight": tr.flight, "flags": flags, "known": inf["known"]}
+            if self.blocked(rec):
+                continue
+            trs.append(tr)
+            recs.append(inf)
+        L = len(FEED_LEADS)
+        out = []
+        if trs:
+            rep = [tr for tr in trs for _ in range(L)]
+            times = np.array([now + ld for _ in trs for ld in FEED_LEADS], float)
+            plat, plon, palt = self.predict(rep, times)
+            ages = np.array([now + ld - tr.t for tr in trs for ld in FEED_LEADS])
+            sig = np.sqrt(self.err.var(np.array([tr.phase for tr in rep]), ages))
+            sig *= np.maximum(ages / MAX_STALE_S, 1.0)      # errors are only measured up to 15 min: extend the trend
+            for i, (tr, inf) in enumerate(zip(trs, recs)):
+                k = slice(i * L, (i + 1) * L)
+                out.append({
+                    "hex": None if tr.hex.startswith("~") else tr.hex,
+                    "flight": tr.flight or None, "r": inf.get("r"), "t": inf.get("t"), "desc": inf.get("desc"),
+                    "ownOp": inf.get("ownOp"), "squawk": inf.get("squawk"), "category": inf.get("category"),
+                    "emergency": inf.get("emergency"),
+                    "flags": [f for f in (AircraftInfo.flag_names(inf.get("dbFlags")) or []) if f != "ladd"] or None,
+                    "gs": round(tr.gs, 1), "track": round(tr.trk, 1), "vr": round(tr.vr), "ground": tr.on_ground,
+                    "phase": tr.phase, "route": bool(self.use_route(tr)), "age": round(now - tr.t, 1),
+                    "arrive": self._arrival_s(tr, now),
+                    "p": [[round(float(a), 5), round(float(b), 5), int(c)]
+                          for a, b, c in zip(plat[k], plon[k], palt[k])],
+                    "s": [round(float(x), 2) for x in sig[k]]})
+        return {"generated": now, "leads": list(FEED_LEADS), "max_stale": MAX_STALE_S, "path_max": PATH_MAX_S,
+                "attribution": "Contains data from adsb.lol (ODbL). Forecast positions; not for navigation.",
+                "aircraft": out}
+
+    def _arrival_s(self, tr, now):
+        """Seconds after 'now' when the aircraft should have landed, or None.
+        Lets the feed server drop flights that have landed."""
+        end = tr.end
+        if tr.land is None and self.use_route(tr) and tr.gs >= 50:
+            end = min(end, tr.t + float(tr.route.cum[-1]) / tr.gs * 3600.0)
+        return round(end - now, 1) if math.isfinite(end) else None
+
+    # -- persistence
+    def state(self):
+        return {"version": STATE_VERSION,
+                "candidates": {c.name: {"last_t": c.last_t, "new_rate": c.new_rate, "expected": c.expected}
+                               for c in self.cands},
+                "error_model": self.err.to_json(),
+                "rate": self.rate.to_json()}
+
+    def bootstrap(self, path):
+        try:
+            with open(path) as f:
+                doc = json.load(f)
+        except FileNotFoundError:
+            return 0
+        except (OSError, json.JSONDecodeError) as e:
+            logging.warning("could not read %s (%s); starting fresh", path, e)
+            return 0
+        now = self.clock()
+        gen = float(doc.get("generated", now)) + float(doc.get("lead_s", 0.0))
+        n = 0
+        for a in doc.get("aircraft", []):
+            try:
+                fx = a.get("fix")
+                if fx:
+                    tr = Track(fx.get("key") or a["hex"], float(fx["t"]), fx["lat"], fx["lon"], fx["alt"], fx["gs"],
+                               fx["trk"], fx.get("turn", 0.0), fx.get("vr", 0.0), fx.get("accel", 0.0),
+                               float("nan") if fx.get("sel_alt") is None else fx["sel_alt"],
+                               bool(fx.get("on_ground", False)), a.get("flight") or "", src=fx.get("src", "adsb"))
+                else:
+                    tr = Track(a["hex"], gen, a["lat"], a["lon"], a.get("alt_ft", 0), a.get("gs_kt", 0),
+                               a.get("track", 0), flight=a.get("flight") or "", on_ground=a.get("phase") == "ground")
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not tr.hex or now - tr.t > MAX_STALE_S or (tr.src == "swim" and (tr.alt > 60000 or abs(tr.vr) > MAX_VR_FPM)):
+                continue
+            tr.vr = sane_vr(tr.vr)
+            self._attach_route(tr)
+            if now > tr.end + LANDED_GRACE_S:
+                continue
+            tr.phase = classify(tr)
+            tr.last_query_t = tr.t
+            self.tracks[tr.hex] = tr
+            if tr.flight and not tr.hex.startswith("~"):
+                self.call_hex[tr.flight] = (tr.hex, tr.t)
+            n += 1
+        st = doc.get("state") or {}
+        for c in self.cands:
+            cs = (st.get("candidates") or {}).get(c.name)
+            if cs:
+                c.last_t, c.new_rate, c.expected = float(cs["last_t"]), float(cs["new_rate"]), float(cs["expected"])
+        if st.get("error_model"):
+            self.err.from_json(st["error_model"])
+        if st.get("rate"):
+            self.rate.from_json(st["rate"])
+        logging.info("bootstrapped %d tracks from %s (file %.0f s old)", n, path, now - gen)
+        return n
+
+    # -- jitter
+    def jitter(self, lat, lon):
+        """Query point with Gaussian noise (std dev QUERY_JITTER_NM, clipped at 2.5 sigma).
+        The scheduler keeps scoring the nominal circle; only the request is moved."""
+        sd = self.query_jitter_nm
+        if sd <= 0:
+            return lat, lon
+        dn = max(-2.5 * sd, min(2.5 * sd, random.gauss(0, sd)))
+        de = max(-2.5 * sd, min(2.5 * sd, random.gauss(0, sd)))
+        return lat + dn / 60.0, lon + de / (60.0 * max(math.cos(math.radians(lat)), 0.2))
+
+    def next_wait(self):
+        """Interval to the next query with Gaussian timing noise (never below half of it)."""
+        if self.time_jitter <= 0:
+            return self.rate.interval
+        return self.rate.interval * max(0.5, 1.0 + random.gauss(0, self.time_jitter))
+
+    # -- main loop
+    def step(self):
+        now = self.clock()
+        self.expire(now)
+        self.merge_swim(now)
+        if now < self.rate.pause_until:
+            return
+        cand = self.choose_query(now)
+        if cand is None:
+            return
+        cand.last_attempt = now
+        qlat, qlon = self.jitter(cand.lat, cand.lon)
+        try:
+            data = self.fetch(qlat, qlon)
+            n, new = self.ingest(cand, data, now)
+            self.rate.ok(now)
+            logging.debug("query %-4s: %4d ac, %3d new | tracking %5d", cand.name, n, new, len(self.tracks))
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                ra = e.headers.get("Retry-After") if e.headers else None
+                try:
+                    ra = float(ra) if ra else None
+                except ValueError:
+                    ra = None
+                self.rate.throttled(now, ra)
+                logging.warning("429 from adsb.lol -> %s", self.rate.status(now))
+            elif e.code >= 500:
+                self.rate.server_error(now)
+                logging.warning("HTTP %s from adsb.lol, pausing 30 s", e.code)
+            else:
+                logging.warning("HTTP %s from adsb.lol for %s", e.code, cand.name)
+        except Exception as e:
+            logging.warning("query %s failed: %s", cand.name, e)
+
+    def _write(self, path, doc):
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(doc, f, separators=(",", ":"))
+        os.replace(tmp, path)
+
+    def run(self, out_path="positions.json", lead_s=0.0, bootstrap=True, info_path="aircraft_info.json",
+            public_path="public_positions.json", feed_path="feed.json"):
+        self.db = AircraftDB()
+        self.db.housekeeping(self.clock())
+        if bootstrap:
+            self.info.load(info_path)
+            for hx, rec in self.info.db.items():           # who flew which callsign in the last few hours
+                cs, seen = rec.get("flight"), rec.get("last_seen", 0)
+                if cs and self.clock() - seen <= CALL_HEX_MAX_AGE_S and seen > self.call_hex.get(cs, (None, 0))[1]:
+                    self.call_hex[cs] = (hx, seen)
+            self.bootstrap(out_path)
+        import signal
+        signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+        try:
+            self._loop(out_path, lead_s, info_path, public_path, feed_path)
+        except KeyboardInterrupt:
+            logging.info("shutting down")
+        finally:
+            self.info.save(info_path)
+            if self.swim is not None:
+                self.swim.stop()
+
+    def _loop(self, out_path, lead_s, info_path, public_path, feed_path="feed.json"):
+        next_t = self.clock()
+        last_info_save = last_log = self.clock()
+        last_feed = 0.0
+        while True:
+            self.step()
+            now = self.clock()
+            snap = self.snapshot(now, lead_s)
+            self._write(out_path, {"generated": now, "lead_s": lead_s, "aircraft": snap, "state": self.state()})
+            self._write(public_path, {"generated": now, "lead_s": lead_s,
+                                      "attribution": "Contains data from adsb.lol (ODbL)",
+                                      "aircraft": self.public_snapshot(snap)})
+            if feed_path and now - last_feed >= FEED_EVERY_S:
+                self._write(feed_path, self.feed(now)); last_feed = now
+            if now - last_info_save >= INFO_SAVE_EVERY_S:
+                self.info.save(info_path); last_info_save = now
+            self.db.housekeeping(now)
+            if self.swim is not None:
+                self.swim.housekeeping(now)
+            if now - last_log >= 600:
+                last_log = now
+                logging.info("tracking %d | %s", len(self.tracks), self.rate.status(now))
+                logging.info("error model: %s", self.err.summary())
+                if self.swim is not None:
+                    logging.info(self.swim.status())
+            next_t = max(next_t + self.next_wait(), now)       # never burst to catch up
+            time.sleep(max(0.0, next_t - self.clock()))
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--out", default="positions.json", help="internal state + estimates (used to resume)")
+    ap.add_argument("--public", default="public_positions.json", help="LADD-filtered output for public use")
+    ap.add_argument("--feed", default="feed.json", help="traffic feed read by feed_server.py")
+    ap.add_argument("--info", default="aircraft_info.json", help="per-aircraft details file (keyed by hex)")
+    ap.add_argument("--lead", type=float, default=0.0, help="report positions this many seconds ahead")
+    ap.add_argument("--min-interval", type=float, default=MIN_INTERVAL_S,
+                    help="fastest allowed polling interval in seconds (default %(default)s)")
+    ap.add_argument("--jitter-nm", type=float, default=QUERY_JITTER_NM,
+                    help="std dev (NM) of random noise added to each query point, 0 = off (default %(default)s)")
+    ap.add_argument("--time-jitter", type=float, default=TIME_JITTER,
+                    help="std dev of random noise on the wait between queries, as a fraction of it (default %(default)s)")
+    ap.add_argument("--no-swim", action="store_true", help="don't connect to FAA SWIM even if configured")
+    ap.add_argument("--fresh", action="store_true", help="ignore saved positions / aircraft info at startup")
+    ap.add_argument("-q", "--quiet", action="store_true")
+    ap.add_argument("-v", "--verbose", action="store_true", help="log every query")
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.WARNING if args.quiet else logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    swim = None
+    if not args.no_swim and swim_mod is not None:
+        swim = swim_mod.SwimFusion()
+        try:
+            swim.start()
+        except Exception as e:
+            logging.error("SWIM connection failed (%s); continuing with ADS-B only", e)
+    elif swim_mod is None:
+        logging.warning("swim_ingest.py not found: SWIM features and IndustryLADD filtering disabled")
+    fc = Forecaster(swim=swim, min_interval=args.min_interval)
+    fc.query_jitter_nm, fc.time_jitter = max(0.0, args.jitter_nm), max(0.0, args.time_jitter)
+    fc.run(
+        args.out, args.lead, bootstrap=not args.fresh, info_path=args.info, public_path=args.public,
+        feed_path=args.feed)

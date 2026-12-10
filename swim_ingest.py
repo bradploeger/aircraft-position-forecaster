@@ -1,0 +1,947 @@
+#!/usr/bin/env python3
+"""
+FAA SWIM (SWIFT portal / SCDS) ingest for the ADS-B forecaster.
+
+What it does
+- Connects to SCDS over Solace JMS (solace-pubsubplus) and consumes your
+  SFDPS (en-route flight data) and TFMS (traffic flow) subscription queues.
+- Parses flight plans, routes, assigned altitudes, track positions,
+  departures, arrivals and cancellations into a thread-safe FlightPlanStore.
+- Expands route strings ("KPHX..TFD.J50.SSO..ELP") into lat/lon waypoints using
+  the FAA NASR 28-day subscription CSV files (fixes, navaids, airports, airways).
+- Provides route-following predictions for aircraft that are conforming to
+  their route, so forecasts turn at waypoints instead of flying straight.
+- Loads the FAA IndustryLADD list so LADD aircraft can be kept out of anything
+  you display or distribute (required by the SCDS service agreement).
+
+Credentials: fill in CONFIG below, or set environment variables, or put the
+same keys in swim_config.json next to this file. Values come from your SCDS
+subscription page on the SWIFT portal (host URL, message VPN, username,
+password, and one queue name per subscribed product).
+
+The XML parsers are written defensively from the published SFDPS (FIXM-based)
+and TFMData R14 schemas but have not been run against live feeds. Run
+    python3 swim_ingest.py --capture
+once you have credentials: it saves sample messages to ./swim_samples/ and
+prints what the parsers extracted, so any field-name differences are easy to fix.
+
+SCDS terms to respect: data is not for NAS-impacting use, must not be
+characterized as FAA data when redistributed, and LADD aircraft must be
+blocked from display/distribution (list updated within five business days of
+each monthly release).
+
+Requires: Python 3.9+, numpy, solace-pubsubplus (pip install solace-pubsubplus)
+"""
+from __future__ import annotations
+import os, re, csv, json, math, time, glob, logging, threading, argparse
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field, asdict
+import numpy as np
+
+# ============================================================================ credentials
+CONFIG = {
+    # --- paste these from your SCDS subscription details -------------------
+    "host": "",            # e.g. "tcps://ems2.swim.faa.gov:55443"
+    "vpn": "",             # message VPN name
+    "username": "",
+    "password": "",
+    "queues": {            # queue name for each subscribed product ("" = not subscribed).
+        "sfdps": "",       # If a subscription has its own credentials, use a dict instead:
+        "tfms": "",        #   {"queue": "...", "username": "...", "password": "...", "host": "...", "vpn": "..."}
+    },
+    # --- local options -------------------------------------------------------
+    "compression_level": 9,          # SCDS requires compressed connections
+    "trust_store": "",               # folder of trusted CA certs (PEM); "" = build one automatically
+    "nasr_dir": "nasr",              # folder with extracted NASR CSV files (FIX_BASE.csv, ...)
+    "ladd_file": "industry_ladd.txt",  # monthly IndustryLADD list (any text/CSV format)
+    "plans_file": "swim_plans.json",   # flight plan cache, reloaded at startup
+    "sample_dir": "swim_samples",
+    "samples_per_product": 0,        # >0 saves that many raw messages per product
+}
+ENV_MAP = {"host": "SWIM_HOST", "vpn": "SWIM_VPN", "username": "SWIM_USER", "password": "SWIM_PASSWORD"}
+
+
+def load_config(path="swim_config.json"):
+    cfg = json.loads(json.dumps(CONFIG))
+    if os.path.exists(path):
+        with open(path) as f:
+            user = json.load(f)
+        for k, v in user.items():
+            if k == "queues":
+                cfg["queues"].update(v)
+            else:
+                cfg[k] = v
+    for k, env in ENV_MAP.items():
+        if os.environ.get(env):
+            cfg[k] = os.environ[env]
+    for prod in list(cfg["queues"]):
+        env = f"SWIM_QUEUE_{prod.upper()}"
+        if os.environ.get(env):
+            cfg["queues"][prod] = os.environ[env]
+    return cfg
+
+
+EARTH_NM = 3440.065
+PLAN_MAX_AGE_S = 24 * 3600         # forget plans not updated for a day
+PLANS_VERSION = 2                  # format of swim_plans.json
+POS_MAX_AGE_S = 90                 # SWIM positions older than this are not used for gap filling
+XTD_MAX_NM = 8.0                   # max cross-track distance to count as "on route"
+TRACK_DIFF_MAX = 45.0              # max angle between aircraft track and route leg
+DIRECT_DIFF_MAX = 12.0             # heading straight at a later route point -> "cleared direct"
+
+
+# ============================================================================ geometry
+def gc_dist(lat1, lon1, lat2, lon2):
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * EARTH_NM * math.asin(min(1.0, math.sqrt(a)))
+
+
+def gc_brg(lat1, lon1, lat2, lon2):
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    y = math.sin(dl) * math.cos(p2)
+    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return math.degrees(math.atan2(y, x)) % 360
+
+
+def gc_dest(lat, lon, brg, d_nm):
+    p1, l1, b, d = math.radians(lat), math.radians(lon), math.radians(brg), d_nm / EARTH_NM
+    p2 = math.asin(math.sin(p1) * math.cos(d) + math.cos(p1) * math.sin(d) * math.cos(b))
+    l2 = l1 + math.atan2(math.sin(b) * math.sin(d) * math.cos(p1), math.cos(d) - math.sin(p1) * math.sin(p2))
+    return math.degrees(p2), (math.degrees(l2) + 540) % 360 - 180
+
+
+def angdiff(a, b):
+    return abs((a - b + 180) % 360 - 180)
+
+
+def cross_along(lat, lon, lat1, lon1, lat2, lon2):
+    """Cross-track and along-track distance (NM) of a point relative to leg 1->2."""
+    d13 = gc_dist(lat1, lon1, lat, lon) / EARTH_NM
+    t13, t12 = math.radians(gc_brg(lat1, lon1, lat, lon)), math.radians(gc_brg(lat1, lon1, lat2, lon2))
+    xt = math.asin(max(-1, min(1, math.sin(d13) * math.sin(t13 - t12))))
+    at = math.acos(max(-1, min(1, math.cos(d13) / max(math.cos(xt), 1e-12))))
+    if math.cos(t13 - t12) < 0:
+        at = -at
+    return xt * EARTH_NM, at * EARTH_NM
+
+
+def gc_interp(lat1, lon1, lat2, lon2, f):
+    """Point a fraction f of the way along the great circle 1->2."""
+    p1, l1, p2, l2 = map(math.radians, (lat1, lon1, lat2, lon2))
+    d = 2 * math.asin(math.sqrt(math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin((l2 - l1) / 2) ** 2))
+    if d < 1e-9:
+        return lat1, lon1
+    a, b = math.sin((1 - f) * d) / math.sin(d), math.sin(f * d) / math.sin(d)
+    x = a * math.cos(p1) * math.cos(l1) + b * math.cos(p2) * math.cos(l2)
+    y = a * math.cos(p1) * math.sin(l1) + b * math.cos(p2) * math.sin(l2)
+    z = a * math.sin(p1) + b * math.sin(p2)
+    return math.degrees(math.atan2(z, math.hypot(x, y))), math.degrees(math.atan2(y, x))
+
+
+# ============================================================================ NASR navigation data
+class NavData:
+    """Fixes, navaids, airports and airways from FAA NASR CSV files.
+
+    Download the current 28-day subscription from the FAA (nfdc.faa.gov, "28 Day NASR
+    Subscription"), extract the CSV data, and point CONFIG["nasr_dir"] at that folder.
+    Any CSV with an identifier column and decimal lat/lon columns is accepted, so a
+    simple 'ident,lat,lon' file of your own also works.
+    """
+    ID_COLS = ("FIX_ID", "NAV_ID", "ARPT_ID", "ICAO_ID", "IDENT", "ID", "ident")
+    LAT_COLS = ("LAT_DECIMAL", "LAT", "LATITUDE", "lat", "latitude")
+    LON_COLS = ("LONG_DECIMAL", "LON", "LONG", "LONGITUDE", "lon", "longitude")
+
+    def __init__(self):
+        self.points: dict[str, list[tuple[float, float]]] = {}
+        self.airways: dict[str, list[str]] = {}
+
+    def add(self, ident, lat, lon):
+        ident = ident.strip().upper()
+        if not ident:
+            return
+        lst = self.points.setdefault(ident, [])
+        if all(abs(lat - a) > 1e-4 or abs(lon - b) > 1e-4 for a, b in lst):
+            lst.append((lat, lon))
+
+    def load_dir(self, path):
+        if not path or not os.path.isdir(path):
+            logging.warning("NASR folder %r not found: route following disabled until it is provided", path)
+            return self
+        for fn in glob.glob(os.path.join(path, "**", "*.csv"), recursive=True):
+            base = os.path.basename(fn).upper()
+            try:
+                with open(fn, newline="", encoding="utf-8", errors="replace") as f:
+                    rd = csv.DictReader(f)
+                    cols = rd.fieldnames or []
+                    if base.startswith("AWY_BASE") or ("AWY_ID" in cols and "AIRWAY_STRING" in cols):
+                        for r in rd:
+                            seq = [x.upper() for x in (r.get("AIRWAY_STRING") or "").split()]
+                            aid = (r.get("AWY_ID") or "").strip().upper()
+                            if aid and seq and aid not in self.airways:
+                                self.airways[aid] = seq
+                        continue
+                    ids = [c for c in self.ID_COLS if c in cols]
+                    la = next((c for c in self.LAT_COLS if c in cols), None)
+                    lo = next((c for c in self.LON_COLS if c in cols), None)
+                    if not ids or not la or not lo:
+                        continue
+                    for r in rd:
+                        try:
+                            lat, lon = float(r[la]), float(r[lo])
+                        except (TypeError, ValueError):
+                            continue
+                        for c in ids:
+                            if r.get(c):
+                                self.add(r[c], lat, lon)
+            except OSError as e:
+                logging.warning("could not read %s: %s", fn, e)
+        logging.info("NASR: %d identifiers, %d airways", len(self.points), len(self.airways))
+        return self
+
+    def lookup(self, ident, near=None):
+        cands = self.points.get(ident.upper())
+        if not cands:
+            # 3-letter US airport ids are often filed with/without the K prefix
+            if len(ident) == 4 and ident[0] == "K":
+                cands = self.points.get(ident[1:])
+            elif len(ident) == 3:
+                cands = self.points.get("K" + ident)
+        if not cands:
+            return None
+        if near is None or len(cands) == 1:
+            return cands[0]
+        return min(cands, key=lambda p: gc_dist(near[0], near[1], p[0], p[1]))
+
+
+LATLON_RE = re.compile(r"^(\d{2})(\d{2})?([NS])(\d{3})(\d{2})?([EW])$")   # 3407N11145W / 34N111W
+FRD_RE = re.compile(r"^([A-Z]{2,5})(\d{3})(\d{3})$")                       # fix-radial-distance
+AIRWAY_RE = re.compile(r"^[A-Z]{1,2}\d{1,4}[A-Z]?$")
+
+
+def expand_route(route: str, nav: NavData, dep=None, arr=None):
+    """Turn a NAS route string into [(lat, lon, ident), ...]. Unknown tokens
+    (SIDs/STARs, speed/altitude suffixes) are skipped."""
+    if not route:
+        return []
+    txt = route.upper().replace("+", "").replace("/.", ".")
+    toks = [t.split("/")[0] for t in re.split(r"[.\s]+", txt) if t and t != "DCT"]
+    pts = []
+    last = None
+    if dep:
+        p = nav.lookup(dep)
+        if p:
+            pts.append((p[0], p[1], dep)); last = p
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        # airway between two fixes
+        if tok in nav.airways and pts and i + 1 < len(toks):
+            seq = nav.airways[tok]
+            a, b = pts[-1][2], toks[i + 1].split("/")[0]
+            if a in seq and b in seq:
+                ia, ib = seq.index(a), seq.index(b)
+                step = 1 if ib > ia else -1
+                for fx in seq[ia + step: ib: step]:
+                    p = nav.lookup(fx, last)
+                    if p:
+                        pts.append((p[0], p[1], fx)); last = p
+            i += 1
+            continue
+        p = None
+        m = LATLON_RE.match(tok)
+        if m:
+            lat = int(m[1]) + (int(m[2]) if m[2] else 0) / 60
+            lon = int(m[4]) + (int(m[5]) if m[5] else 0) / 60
+            p = (lat * (1 if m[3] == "N" else -1), lon * (1 if m[6] == "E" else -1))
+        elif FRD_RE.match(tok) and not nav.lookup(tok):
+            m = FRD_RE.match(tok)
+            base = nav.lookup(m[1], last)
+            if base:   # radial is magnetic; CONUS variation is ignored (a few NM error at most)
+                p = gc_dest(base[0], base[1], float(m[2]), float(m[3]))
+        elif not AIRWAY_RE.match(tok) or nav.lookup(tok):
+            p = nav.lookup(tok, last)
+        if p and (not pts or gc_dist(pts[-1][0], pts[-1][1], p[0], p[1]) > 0.5):
+            # reject obviously wrong lookups (identifier reused far away)
+            if last is None or gc_dist(last[0], last[1], p[0], p[1]) < 1500:
+                pts.append((p[0], p[1], tok)); last = p
+        i += 1
+    if arr:
+        p = nav.lookup(arr, last)
+        if p and (not pts or pts[-1][2] != arr):
+            pts.append((p[0], p[1], arr))
+    return pts
+
+
+# ============================================================================ flight plans
+@dataclass
+class FlightPlan:
+    callsign: str
+    hex: str = ""
+    route: str = ""
+    dep: str = ""
+    arr: str = ""
+    actype: str = ""
+    assigned_alt: float | None = None     # ft
+    updated: float = 0.0
+    closed: bool = False
+    departed: float | None = None
+    # latest radar-derived position (for gap filling)
+    pos_t: float | None = None
+    pos_lat: float | None = None
+    pos_lon: float | None = None
+    pos_alt: float | None = None
+    pos_gs: float | None = None
+    pos_trk: float | None = None
+    gufi: str = ""                        # SFDPS flight id of the flight currently being tracked
+    _pts: list | None = field(default=None, repr=False)
+    _pts_key: str = field(default="", repr=False)
+
+    def waypoints(self, nav: NavData):
+        key = f"{self.route}|{self.dep}|{self.arr}"
+        if self._pts is None or self._pts_key != key:
+            self._pts = expand_route(self.route, nav, self.dep or None, self.arr or None)
+            self._pts_key = key
+        return self._pts
+
+
+class FlightPlanStore:
+    def __init__(self, nav: NavData):
+        self.nav = nav
+        self.lock = threading.Lock()
+        self.by_call: dict[str, FlightPlan] = {}
+        self.hex_index: dict[str, str] = {}
+        self.ident: dict[str, list] = {}       # gufi -> [hex, type, updated]
+        self.counts = {"sfdps": 0, "tfms": 0, "parsed": 0, "errors": 0}
+
+    def upsert(self, callsign, **kw):
+        callsign = callsign.strip().upper()
+        if not callsign:
+            return
+        with self.lock:
+            fp = self.by_call.get(callsign)
+            if fp is None:
+                fp = self.by_call[callsign] = FlightPlan(callsign)
+            gufi = kw.pop("gufi", None)
+            if gufi:
+                # Callsigns are reused, so the airframe is remembered per flight (gufi). Plans for a later
+                # flight can arrive while this one is airborne: only a position switches flights.
+                idn = self.ident.setdefault(gufi, ["", "", 0.0])
+                idn[0] = kw.get("hex") or idn[0]; idn[1] = kw.get("actype") or idn[1]; idn[2] = time.time()
+                if kw.get("pos_t") is not None and (fp.pos_t is None or kw["pos_t"] >= fp.pos_t):
+                    if fp.gufi != gufi:
+                        fp.hex, fp.assigned_alt = "", None
+                        if fp.gufi:                    # a different flight: don't keep the old one's type
+                            fp.actype = ""
+                        fp.gufi = gufi
+                    kw["hex"], kw["actype"], kw["closed"] = idn[0], idn[1], False
+                elif fp.gufi and fp.gufi != gufi:
+                    for k in ("hex", "actype", "assigned_alt", "closed", "departed"):
+                        kw.pop(k, None)
+            old_hex = fp.hex
+            for k, v in kw.items():
+                if v is None or v == "":
+                    continue
+                if k.startswith("pos_") and fp.pos_t is not None and kw.get("pos_t") is not None \
+                        and kw["pos_t"] < fp.pos_t:
+                    continue           # older position than we have
+                setattr(fp, k, v)
+            fp.updated = time.time()
+            if old_hex and old_hex != fp.hex and self.hex_index.get(old_hex) == callsign:
+                del self.hex_index[old_hex]
+            if fp.hex:
+                self.hex_index[fp.hex] = callsign
+
+    def get(self, callsign=None, hx=None):
+        with self.lock:
+            if hx and hx in self.hex_index:
+                fp = self.by_call.get(self.hex_index[hx])
+                if fp and not fp.closed:
+                    return fp
+            if callsign:
+                fp = self.by_call.get(callsign.strip().upper())
+                if fp and not fp.closed:
+                    return fp
+        return None
+
+    def recent_positions(self, now, max_age=POS_MAX_AGE_S):
+        with self.lock:
+            return [fp for fp in self.by_call.values()
+                    if not fp.closed and fp.pos_t is not None and now - fp.pos_t <= max_age]
+
+    def prune(self, now):
+        with self.lock:
+            for k in [k for k, fp in self.by_call.items() if now - fp.updated > PLAN_MAX_AGE_S
+                      or (fp.closed and now - fp.updated > 1800)]:
+                fp = self.by_call.pop(k)
+                if fp.hex and self.hex_index.get(fp.hex) == k:
+                    del self.hex_index[fp.hex]
+            for g in [g for g, v in self.ident.items() if now - v[2] > PLAN_MAX_AGE_S]:
+                del self.ident[g]
+
+    def save(self, path):
+        with self.lock:
+            data = [{k: v for k, v in asdict(fp).items() if not k.startswith("_")}
+                    for fp in self.by_call.values() if not fp.closed]
+            ident = {g: list(v) for g, v in self.ident.items()}
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"saved": time.time(), "version": PLANS_VERSION, "ident": ident, "plans": data}, f, separators=(",", ":"))
+        os.replace(tmp, path)
+
+    def load(self, path):
+        try:
+            with open(path) as f:
+                doc = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            return 0
+        n = 0
+        current = doc.get("version", 1) >= PLANS_VERSION
+        if current:
+            self.ident = doc.get("ident") or {}
+        for d in doc.get("plans", []):
+            if not current:                # older files hold altitudes that were scaled wrongly
+                d["assigned_alt"] = d["pos_alt"] = d["pos_t"] = None
+            if time.time() - d.get("updated", 0) > PLAN_MAX_AGE_S:
+                continue
+            fp = FlightPlan(**{k: v for k, v in d.items() if k in FlightPlan.__dataclass_fields__})
+            self.by_call[fp.callsign] = fp
+            if fp.hex:
+                self.hex_index[fp.hex] = fp.callsign
+            n += 1
+        logging.info("loaded %d cached flight plans", n)
+        return n
+
+
+# ============================================================================ XML parsing
+def local(tag):
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+
+def find_all(el, name):
+    return [e for e in el.iter() if local(e.tag) == name]
+
+
+def find1(el, *names):
+    for n in names:
+        for e in el.iter():
+            if local(e.tag) == n:
+                return e
+    return None
+
+
+def attr(el, *names):
+    if el is None:
+        return None
+    for n in names:
+        for k, v in el.attrib.items():
+            if local(k) == n and v != "":
+                return v
+    return None
+
+
+def text(el):
+    return el.text.strip() if el is not None and el.text and el.text.strip() else None
+
+
+def to_float(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_time(s):
+    """ISO-8601 -> epoch seconds (UTC)."""
+    if not s:
+        return None
+    s = s.strip().replace("Z", "+00:00")
+    try:
+        from datetime import datetime
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            from datetime import timezone
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def norm_hex(v):
+    if not v:
+        return ""
+    v = v.strip().lower()
+    if re.fullmatch(r"[0-9a-f]{6}", v):
+        return v
+    if re.fullmatch(r"[0-7]{8}", v):           # octal Mode S code
+        return f"{int(v, 8):06x}"
+    return ""
+
+
+def alt_hundreds(v):
+    """TFMS altitude in hundreds of feet: '350', '350C', 'FL350', '009' -> feet."""
+    m = re.search(r"\d+(?:\.\d+)?", str(v)) if v is not None else None
+    if not m:
+        return None
+    x = float(m[0])
+    return x * 100 if x < 1000 else x
+
+
+def alt_uom(el):
+    """SFDPS altitude element -> feet, using its unit: FEET (900.0 is 900 ft) or FLIGHT_LEVEL."""
+    x = to_float(text(el))
+    if x is None:
+        return None
+    unit = (attr(el, "uom") or "FEET").upper()
+    return x * 100 if unit in ("FLIGHT_LEVEL", "FL") else x / 0.3048 if unit.startswith("MET") else x
+
+
+def adsb_address(fl):
+    """ICAO address of the tracked aircraft from a track message's supplemental data ('-A874A4')."""
+    for e in find_all(fl, "nameValue"):
+        if attr(e, "name") == "ADSB_02M_52B":
+            m = re.search(r"-([0-9A-Fa-f]{6})$", attr(e, "value") or "")
+            return m[1].lower() if m and m[1] not in ("000000", "FFFFFF") else ""
+    return ""
+
+
+def parse_sfdps(xml_text: str, store: FlightPlanStore):
+    """SFDPS flight messages (FIXM-based 'MessageCollection' of 'flight' elements)."""
+    root = ET.fromstring(xml_text)
+    n = 0
+    flights = find_all(root, "flight") or ([root] if local(root.tag) == "flight" else [])
+    for fl in flights:
+        fid = find1(fl, "flightIdentification")
+        cs = attr(fid, "aircraftIdentification")
+        if not cs:
+            continue
+        src = (attr(fl, "source") or "").upper()
+        ts = parse_time(attr(fl, "timestamp"))
+        kw = {}
+        ad = find1(fl, "aircraftDescription")
+        kw["gufi"] = text(find1(fl, "gufi"))
+        kw["hex"] = adsb_address(fl) or norm_hex(attr(ad, "aircraftAddress", "modeSCode"))
+        kw["actype"] = text(find1(ad, "icaoModelIdentifier")) if ad is not None else None
+        kw["dep"] = attr(find1(fl, "departure"), "departurePoint")
+        kw["arr"] = attr(find1(fl, "arrival"), "arrivalPoint")
+        for rt in find_all(fl, "route"):
+            r = attr(rt, "nasRouteText", "rawRouteText", "routeText")
+            if r:
+                kw["route"] = r
+                break
+        aa = find1(fl, "assignedAltitude")
+        if aa is not None:
+            # 0 = no altitude to level at (VFR, or a block altitude)
+            kw["assigned_alt"] = alt_uom(find1(aa, "simple", "vfrPlus")) or 0.0
+        # radar track position (TH messages)
+        ep = find1(fl, "enRoute")
+        pos = find1(ep, "position") if ep is not None else None
+        if pos is not None:
+            p = text(find1(pos, "pos"))
+            if p:
+                try:
+                    lat, lon = map(float, p.split()[:2])
+                    kw.update(pos_t=parse_time(attr(pos, "positionTime")) or ts or time.time(),
+                              pos_lat=lat, pos_lon=lon,
+                              pos_alt=alt_uom(find1(pos, "altitude", "targetAltitude")),
+                              pos_gs=to_float(text(find1(pos, "surveillance"))))
+                    tv = find1(pos, "trackVelocity")
+                    if tv is not None:
+                        vx, vy = to_float(text(find1(tv, "x"))), to_float(text(find1(tv, "y")))
+                        if vx is not None and vy is not None:
+                            kw["pos_trk"] = math.degrees(math.atan2(vx, vy)) % 360
+                            kw["pos_gs"] = kw.get("pos_gs") or math.hypot(vx, vy)
+                except ValueError:
+                    pass
+        if src in ("DH",) or find1(fl, "actual") is not None and attr(find1(fl, "departure"), "departureTime"):
+            kw["departed"] = ts
+        if src in ("CL", "AH_CANCEL") or find1(fl, "cancellation") is not None or \
+                (attr(fl, "flightStatus") or "").upper() in ("CANCELLED", "COMPLETED"):
+            kw["closed"] = True
+        store.upsert(cs, **kw)
+        n += 1
+    return n
+
+
+def dms(el):
+    """TFMS latitudeDMS/longitudeDMS element -> decimal degrees."""
+    if el is None:
+        return None
+    d, m, s = (to_float(attr(el, k)) or 0 for k in ("degrees", "minutes", "seconds"))
+    v = d + m / 60 + s / 3600
+    return -v if (attr(el, "direction") or "").upper() in ("SOUTH", "WEST", "S", "W") else v
+
+
+def parse_tfms(xml_text: str, store: FlightPlanStore):
+    """TFMData R14 'fltdMessage' elements (flight plans, track info, departures, arrivals)."""
+    root = ET.fromstring(xml_text)
+    n = 0
+    for m in find_all(root, "fltdMessage"):
+        cs = attr(m, "acid")
+        if not cs:
+            continue
+        mt = (attr(m, "msgType") or "").lower()
+        ts = parse_time(attr(m, "sourceTimeStamp")) or time.time()
+        kw = {"dep": attr(m, "depArpt"), "arr": attr(m, "arrArpt")}
+        if "trackinformation" in mt:
+            lat = dms(find1(m, "latitudeDMS")); lon = dms(find1(m, "longitudeDMS"))
+            ra = find1(m, "reportedAltitude")
+            if lat is not None and lon is not None:
+                kw.update(pos_t=ts, pos_lat=lat, pos_lon=lon,
+                          pos_gs=to_float(text(find1(m, "speed"))),
+                          # The <assignedAltitude> inside <reportedAltitude> is the aircraft's current
+                          # altitude, not its clearance, so it must not be used as the level-off altitude.
+                          pos_alt=alt_hundreds(text(find1(ra, "simpleAltitude")) if ra is not None else None))
+        if "flightplan" in mt or "amendment" in mt or "flightcreate" in mt:
+            for e in m.iter():
+                ln = local(e.tag).lower()
+                if "route" in ln and text(e) and re.search(r"[A-Z]{2,}", text(e)):
+                    kw["route"] = text(e)
+                    break
+            at = find1(m, "aircraftModel", "aircraftType")
+            kw["actype"] = text(at)
+            ra = find1(m, "requestedAltitude", "assignedAltitude")
+            if ra is not None:
+                kw["assigned_alt"] = alt_hundreds(text(find1(ra, "simpleAltitude")) or text(ra))
+        if "departure" in mt:
+            kw["departed"] = ts
+        if "arrival" in mt or "cancel" in mt:
+            kw["closed"] = True
+        store.upsert(cs, **kw)
+        n += 1
+    return n
+
+
+PARSERS = {"sfdps": parse_sfdps, "tfms": parse_tfms}
+
+
+# ============================================================================ LADD
+class LaddList:
+    """FAA IndustryLADD registrations. Any file format: every N-number found is loaded."""
+    NNUM = re.compile(r"\bN[1-9][0-9A-Z]{0,4}\b")
+
+    def __init__(self, path=None):
+        self.regs: set[str] = set()
+        self.loaded_at = None
+        if path:
+            self.load(path)
+
+    def load(self, path):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                self.regs = set(self.NNUM.findall(f.read().upper()))
+            self.loaded_at = os.path.getmtime(path)
+            logging.info("LADD list: %d registrations from %s", len(self.regs), path)
+            if time.time() - self.loaded_at > 40 * 86400:
+                logging.warning("LADD list is over 40 days old: download the current IndustryLADD list")
+        except OSError:
+            logging.warning("LADD list %r not found: only adsb.lol's LADD flag will be used", path)
+
+    def blocked(self, reg=None, callsign=None):
+        return bool((reg and reg.upper() in self.regs) or (callsign and callsign.strip().upper() in self.regs))
+
+
+# ============================================================================ route prediction
+@dataclass
+class RoutePath:
+    lats: list
+    lons: list
+    cum: np.ndarray            # cumulative distance (NM) from the aircraft position
+    mode: str                  # "on_route" or "direct"
+
+
+def build_path(lat, lon, trk, wpts):
+    """Decide whether an aircraft is following its route; return the path ahead or None."""
+    if len(wpts) < 2:
+        return None
+    best = None
+    for i in range(len(wpts) - 1):
+        a, b = wpts[i], wpts[i + 1]
+        leg = gc_dist(a[0], a[1], b[0], b[1])
+        if leg < 0.5:
+            continue
+        xt, at = cross_along(lat, lon, a[0], a[1], b[0], b[1])
+        if -5 <= at <= leg + 2 and abs(xt) < XTD_MAX_NM:
+            # leg course near the aircraft
+            f = min(max(at / leg, 0), 1)
+            plat, plon = gc_interp(a[0], a[1], b[0], b[1], f)
+            course = gc_brg(plat, plon, b[0], b[1]) if f < 0.999 else gc_brg(a[0], a[1], b[0], b[1])
+            if angdiff(course, trk) < TRACK_DIFF_MAX and (best is None or abs(xt) < best[0]):
+                best = (abs(xt), i + 1)
+    mode = "on_route"
+    if best is None:
+        # cleared direct to a later fix?
+        cand = [(gc_dist(lat, lon, w[0], w[1]), j) for j, w in enumerate(wpts)
+                if gc_dist(lat, lon, w[0], w[1]) > 5 and angdiff(gc_brg(lat, lon, w[0], w[1]), trk) < DIRECT_DIFF_MAX]
+        if not cand:
+            return None
+        best = (0, min(cand)[1])
+        mode = "direct"
+    nxt = best[1]
+    lats, lons = [lat] + [w[0] for w in wpts[nxt:]], [lon] + [w[1] for w in wpts[nxt:]]
+    cum = np.zeros(len(lats))
+    for k in range(1, len(lats)):
+        cum[k] = cum[k - 1] + gc_dist(lats[k - 1], lons[k - 1], lats[k], lons[k])
+    return RoutePath(lats, lons, cum, mode)
+
+
+def along_path(path: RoutePath, dist_nm):
+    """Position after flying dist_nm along the path (holds at the last point)."""
+    if dist_nm >= path.cum[-1]:
+        return path.lats[-1], path.lons[-1]
+    k = int(np.searchsorted(path.cum, dist_nm, side="right")) - 1
+    seg = path.cum[k + 1] - path.cum[k]
+    f = 0.0 if seg <= 0 else (dist_nm - path.cum[k]) / seg
+    return gc_interp(path.lats[k], path.lons[k], path.lats[k + 1], path.lons[k + 1], f)
+
+
+# ============================================================================ TLS trust store
+def build_trust_store(folder="solace_truststore"):
+    """The Solace client does not use the operating system's certificate store; it needs a
+    folder of CA certificates, one PEM file each. Build it from the OS store (Windows/macOS/
+    Linux via Python's ssl module) plus certifi's bundle if installed. Returns the folder."""
+    import ssl
+    pems = []
+    try:
+        ctx = ssl.create_default_context()
+        ctx.load_default_certs()
+        pems += [ssl.DER_cert_to_PEM_cert(d) for d in ctx.get_ca_certs(binary_form=True)]
+    except Exception as e:
+        logging.debug("OS certificate store not readable: %s", e)
+    try:
+        import certifi
+        with open(certifi.where()) as f:
+            bundle = f.read()
+        pems += ["-----BEGIN CERTIFICATE-----" + p.split("-----END CERTIFICATE-----")[0] + "-----END CERTIFICATE-----\n"
+                 for p in bundle.split("-----BEGIN CERTIFICATE-----")[1:]]
+    except ImportError:
+        pass
+    if not pems:
+        raise RuntimeError("no CA certificates found: pip install certifi, or set trust_store in swim_config.json")
+    os.makedirs(folder, exist_ok=True)
+    for old in glob.glob(os.path.join(folder, "ca_*.pem")):
+        os.remove(old)
+    seen = set()
+    for i, p in enumerate(pems):
+        if p in seen:
+            continue
+        seen.add(p)
+        with open(os.path.join(folder, f"ca_{i:04d}.pem"), "w") as f:
+            f.write(p)
+    logging.info("TLS trust store: %d CA certificates in %s", len(seen), folder)
+    return os.path.abspath(folder)
+
+
+# ============================================================================ Solace consumer
+class SwimClient:
+    """Consumes SCDS queues on background threads and feeds the FlightPlanStore."""
+
+    def __init__(self, cfg, store: FlightPlanStore):
+        self.cfg, self.store = cfg, store
+        self.service = None
+        self.receivers = []
+        self.saved = {}
+
+    def specs(self):
+        """(product, settings) for every subscribed queue; per-queue values override the defaults."""
+        out = []
+        for product, q in self.cfg["queues"].items():
+            if not q or product not in PARSERS:
+                continue
+            q = {"queue": q} if isinstance(q, str) else dict(q)
+            spec = {k: q.get(k) or self.cfg.get(k) for k in ("host", "vpn", "username", "password")}
+            spec["queue"] = q.get("queue")
+            if all(spec.values()):
+                out.append((product, spec))
+            else:
+                missing = [k for k, v in spec.items() if not v]
+                logging.warning("SWIM %s subscription is missing %s", product, ", ".join(missing))
+        return out
+
+    def configured(self):
+        return bool(self.specs())
+
+    def _on_payload(self, product, payload: str):
+        self.store.counts[product] = self.store.counts.get(product, 0) + 1
+        lim = self.cfg.get("samples_per_product", 0)
+        if lim and self.saved.get(product, 0) < lim:
+            os.makedirs(self.cfg["sample_dir"], exist_ok=True)
+            k = self.saved.get(product, 0)
+            with open(os.path.join(self.cfg["sample_dir"], f"{product}_{k:04d}.xml"), "w") as f:
+                f.write(payload)
+            self.saved[product] = k + 1
+        try:
+            self.store.counts["parsed"] += PARSERS[product](payload, self.store)
+        except ET.ParseError as e:
+            self.store.counts["errors"] += 1
+            logging.debug("%s parse error: %s", product, e)
+
+    def start(self):
+        if not self.configured():
+            logging.warning("SWIM credentials not set: running on ADS-B only (edit CONFIG in swim_ingest.py)")
+            return False
+        from solace.messaging.messaging_service import MessagingService
+        from solace.messaging.config.retry_strategy import RetryStrategy
+        from solace.messaging.resources.queue import Queue
+        from solace.messaging.receiver.message_receiver import MessageHandler
+        from solace.messaging.config.solace_properties import (transport_layer_properties as tl,
+                                                                 service_properties as sp,
+                                                                 authentication_properties as au,
+                                                                 transport_layer_security_properties as tls)
+        trust = None
+        services = {}
+        client = self
+
+        for product, spec in self.specs():
+            key = (spec["host"], spec["vpn"], spec["username"], spec["password"])
+            if key not in services:
+                props = {tl.HOST: spec["host"], sp.VPN_NAME: spec["vpn"],
+                         au.SCHEME_BASIC_USER_NAME: spec["username"], au.SCHEME_BASIC_PASSWORD: spec["password"],
+                         tl.COMPRESSION_LEVEL: int(self.cfg.get("compression_level", 9))}
+                if spec["host"].lower().startswith("tcps"):
+                    if trust is None:
+                        trust = self.cfg.get("trust_store") or build_trust_store()
+                    props[tls.TRUST_STORE_PATH] = trust
+                svc = (MessagingService.builder().from_properties(props)
+                       .with_connection_retry_strategy(RetryStrategy.parametrized_retry(20, 5000))
+                       .with_reconnection_retry_strategy(RetryStrategy.forever_retry(5000)).build())
+                svc.connect()
+                logging.info("SWIM: connected to %s as %s", spec["host"], spec["username"])
+                services[key] = svc
+            service = services[key]
+            qname = spec["queue"]
+
+            class Handler(MessageHandler):
+                def __init__(self, prod, rcv_ref):
+                    self.prod, self.rcv_ref = prod, rcv_ref
+
+                def on_message(self, message):
+                    payload = message.get_payload_as_string()
+                    if payload is None:
+                        b = message.get_payload_as_bytes()
+                        payload = b.decode("utf-8", errors="replace") if b else ""
+                    client._on_payload(self.prod, payload)
+                    try:
+                        self.rcv_ref[0].ack(message)
+                    except Exception:
+                        pass
+
+            ref = [None]
+            rcv = (service.create_persistent_message_receiver_builder()
+                   .build(Queue.durable_exclusive_queue(qname)))
+            ref[0] = rcv
+            rcv.start()
+            rcv.receive_async(Handler(product, ref))
+            self.receivers.append(rcv)
+            logging.info("SWIM: consuming %s from queue %s", product, qname)
+        self.services = list(services.values())
+        return True
+
+    def stop(self):
+        for r in self.receivers:
+            try:
+                r.terminate()
+            except Exception:
+                pass
+        for svc in getattr(self, "services", []):
+            try:
+                svc.disconnect()
+            except Exception:
+                pass
+
+
+# ============================================================================ fusion API used by the forecaster
+class SwimFusion:
+    def __init__(self, cfg=None):
+        self.cfg = cfg or load_config()
+        self.nav = NavData().load_dir(self.cfg["nasr_dir"])
+        self.store = FlightPlanStore(self.nav)
+        self.store.load(self.cfg["plans_file"])
+        self.ladd = LaddList(self.cfg["ladd_file"])
+        self.client = SwimClient(self.cfg, self.store)
+        self._last_save = time.time()
+
+    def start(self):
+        return self.client.start()
+
+    def stop(self):
+        self.client.stop()
+        self.save()
+
+    def save(self):
+        try:
+            self.store.save(self.cfg["plans_file"])
+        except OSError as e:
+            logging.warning("could not save flight plans: %s", e)
+
+    def housekeeping(self, now):
+        if now - self._last_save > 120:
+            self.store.prune(now)
+            self.save()
+            self._last_save = now
+
+    def plan_for(self, hx, callsign):
+        return self.store.get(callsign=callsign, hx=hx)
+
+    def route_path(self, hx, callsign, lat, lon, trk, on_ground):
+        if on_ground or not self.nav.points:
+            return None
+        fp = self.plan_for(hx, callsign)
+        if fp is None:
+            return None
+        wpts = fp.waypoints(self.nav)
+        return build_path(lat, lon, trk, wpts)
+
+    def path_for_plan(self, fp, lat, lon, trk, on_ground):
+        if fp is None or on_ground or not self.nav.points:
+            return None
+        return build_path(lat, lon, trk, fp.waypoints(self.nav))
+
+    def status(self):
+        c = self.store.counts
+        return (f"SWIM msgs sfdps={c.get('sfdps', 0)} tfms={c.get('tfms', 0)} parsed={c['parsed']} "
+                f"errors={c['errors']} plans={len(self.store.by_call)}")
+
+
+# ============================================================================ CLI
+def main():
+    ap = argparse.ArgumentParser(description="SWIM ingest test tool")
+    ap.add_argument("--capture", type=int, nargs="?", const=50, default=None,
+                    help="connect, save N raw messages per product to swim_samples/, print parsed plans")
+    ap.add_argument("--replay", help="parse saved sample files (folder) and print what was extracted")
+    ap.add_argument("--route", help="expand a route string, e.g. 'KPHX..TFD.J50.SSO..KELP'")
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    cfg = load_config()
+    if args.route:
+        nav = NavData().load_dir(cfg["nasr_dir"])
+        for p in expand_route(args.route, nav):
+            print(f"{p[2]:>8} {p[0]:9.4f} {p[1]:10.4f}")
+        return
+    nav = NavData().load_dir(cfg["nasr_dir"])
+    store = FlightPlanStore(nav)
+    if args.replay:
+        for fn in sorted(glob.glob(os.path.join(args.replay, "*.xml"))):
+            prod = "tfms" if os.path.basename(fn).startswith("tfms") else "sfdps"
+            with open(fn) as f:
+                PARSERS[prod](f.read(), store)
+    else:
+        cfg["samples_per_product"] = args.capture or 0
+        cl = SwimClient(cfg, store)
+        if not cl.start():
+            return
+        try:
+            time.sleep(60)
+        finally:
+            cl.stop()
+    for fp in list(store.by_call.values())[:40]:
+        print(f"{fp.callsign:8} hex={fp.hex or '-':6} {fp.dep or '?'}->{fp.arr or '?'} type={fp.actype or '-'} "
+              f"alt={fp.assigned_alt} pos={fp.pos_lat},{fp.pos_lon} route={fp.route[:60]!r} "
+              f"wpts={len(fp.waypoints(nav))}")
+    print(f"{len(store.by_call)} flights, counts={store.counts}")
+
+
+if __name__ == "__main__":
+    main()

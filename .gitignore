@@ -1,0 +1,24 @@
+# Credentials: never commit
+swim_config.json
+.env
+
+# Runtime state and caches written by the scripts
+positions.json
+public_positions.json
+feed.json
+aircraft_info.json
+aircraft_db.sqlite*
+swim_plans.json
+*.tmp
+swim_samples/
+solace_truststore/
+backup_*/
+
+# Downloaded FAA data (see README)
+nasr/
+industry_ladd.txt
+
+__pycache__/
+.venv/
+.idea/
+*.zip

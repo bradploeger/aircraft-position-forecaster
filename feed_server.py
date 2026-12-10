@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""
+Traffic feed web service for SkyTag and the Airspace 3D viewer.
+
+Reads feed.json written by adsb_forecaster.py (ADS-B + SWIM forecasts, LADD aircraft
+already removed) and serves it over HTTP in the same JSON shape as the adsb.lol /
+ADSBExchange v2 API, so existing clients only need a new base URL.
+
+Every response gives positions for the moment of the request (or ?lead= seconds
+later, up to 15 min), interpolated along each aircraft's forecast path, which
+follows its flight-plan route where the forecaster is using one.
+
+Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
+  /v2/lat/{lat}/lon/{lon}/dist/{nm}     aircraft within nm (max 250) of a point
+  /v2/point/{lat}/{lon}/{nm}            same, short form
+  /v2/box/{south}/{north}/{west}/{east} aircraft inside a lat/lon box
+  /v2/all                               every aircraft (lower 48)
+  /v2/hex/{hex}  /v2/callsign/{cs}  /v2/reg/{reg}
+  /health                               feed age and counts (for monitoring)
+Query parameters
+  lead=SECONDS   positions this far ahead of now (0-900, default 0)
+  path=1         include each aircraft's remaining forecast path
+                 [[seconds_from_now, lat, lon, alt_ft, expected_error_nm], ...], up to 30 min ahead.
+                 forecast.arrive_s = seconds until it should have landed, if known
+
+Privacy (SkyTag requirement: no user location finer than 0.1 deg is ever stored or
+logged): query coordinates are rounded to 0.1 deg (box edges rounded outward) as soon
+as the URL is parsed, the search radius is padded so nothing near the user is missed,
+and this server writes no access log at all. Configure nginx with access_log off for
+these paths too (see the deployment notes). Distances ("dst"/"dir") are measured from
+the rounded point; clients should compute exact geometry from their own position.
+
+Run:  python3 feed_server.py --feed feed.json --port 8090
+Requires: Python 3.9+, numpy
+"""
+from __future__ import annotations
+import os, re, json, math, time, gzip, logging, argparse, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit, parse_qs
+import numpy as np
+
+EARTH_NM = 3440.065
+PRIVACY_ROUND_DEG = 0.1
+ROUND_PAD_NM = 4.5          # half-diagonal of a 0.1 deg cell, so rounding never drops nearby traffic
+MAX_RADIUS_NM = 250
+MAX_LEAD_S = 900
+STALE_WARN_S = 60           # feed older than this -> "stale": true
+STALE_FAIL_S = 900          # feed older than this -> 503
+CACHE_TTL_S = 1.0           # identical requests within this window share one response
+CACHE_MAX = 4000
+ARRIVED_GRACE_S = 120        # keep a flight this long after its forecast arrival, then drop it
+
+
+# ----------------------------------------------------------------------------- feed
+class Feed:
+    """Loads feed.json when it changes and answers position queries."""
+
+    def __init__(self, path):
+        self.path = path
+        self.mtime = None
+        self.lock = threading.Lock()
+        self.gen = 0.0
+        self.n = 0
+        self.leads = np.zeros(1)
+        self.max_stale = 900
+        self.path_max = 0.0
+        self.attribution = ""
+        self.meta = []
+        self.lat = self.lon = self.alt = self.sig = np.zeros((0, 1))
+        self.age = self.gs = self.trk = self.vr = np.zeros(0)
+        self.ground = np.zeros(0, bool)
+        self.arrive = np.zeros(0)
+        self.by_hex, self.by_call, self.by_reg = {}, {}, {}
+
+    def refresh(self):
+        try:
+            m = os.stat(self.path).st_mtime
+        except OSError:
+            return
+        if m == self.mtime:
+            return
+        try:
+            with open(self.path) as f:
+                doc = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            return                         # writer is mid-replace; try again next request
+        ac = doc.get("aircraft", [])
+        leads = np.array(doc.get("leads", [0]), float)
+        L = len(leads)
+        ac = [a for a in ac if len(a.get("p", [])) == L]
+        P = np.array([a["p"] for a in ac], float).reshape(len(ac), L, 3)
+        S = np.array([a.get("s", [0] * L) for a in ac], float).reshape(len(ac), L)
+        meta = [{k: v for k, v in a.items() if k not in ("p", "s")} for a in ac]
+        by_hex = {a["hex"]: i for i, a in enumerate(meta) if a.get("hex")}
+        by_call = {a["flight"].strip().upper(): i for i, a in enumerate(meta) if a.get("flight")}
+        by_reg = {a["r"].upper(): i for i, a in enumerate(meta) if a.get("r")}
+        with self.lock:
+            self.mtime = m
+            self.gen = float(doc.get("generated", m))
+            self.leads, self.max_stale = leads, float(doc.get("max_stale", 900))
+            self.path_max = float(doc.get("path_max", 0))
+            self.attribution = doc.get("attribution", "")
+            self.meta, self.n = meta, len(meta)
+            self.lat, self.lon, self.alt, self.sig = P[:, :, 0], P[:, :, 1], P[:, :, 2], S
+            self.age = np.array([a.get("age", 0) for a in meta], float)
+            self.gs = np.array([a.get("gs") or 0 for a in meta], float)
+            self.trk = np.array([a.get("track") or 0 for a in meta], float)
+            self.vr = np.array([a.get("vr") or 0 for a in meta], float)
+            self.ground = np.array([bool(a.get("ground")) for a in meta])
+            self.arrive = np.array([a["arrive"] if a.get("arrive") is not None else np.inf for a in meta], float)
+            self.by_hex, self.by_call, self.by_reg = by_hex, by_call, by_reg
+
+    def at(self, dt):
+        """Interpolated (lat, lon, alt, sigma, valid) for every aircraft dt seconds after 'generated'."""
+        lv = self.leads
+        dt = float(min(max(dt, lv[0]), lv[-1]))
+        j = int(np.clip(np.searchsorted(lv, dt, side="right") - 1, 0, len(lv) - 2)) if len(lv) > 1 else 0
+        if len(lv) == 1:
+            f = 0.0
+            a = b = 0
+        else:
+            a, b = j, j + 1
+            f = (dt - lv[a]) / (lv[b] - lv[a])
+        lerp = lambda X: X[:, a] + (X[:, b] - X[:, a]) * f
+        valid = (self.age + dt <= self.max_stale) & (dt <= self.arrive + ARRIVED_GRACE_S)
+        return lerp(self.lat), lerp(self.lon), lerp(self.alt), lerp(self.sig), valid
+
+
+# ----------------------------------------------------------------------------- geometry
+def dist_dir(lat0, lon0, lat, lon):
+    p1, p2 = math.radians(lat0), np.radians(lat)
+    dl = np.radians(lon - lon0)
+    a = np.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * np.cos(p2) * np.sin(dl / 2) ** 2
+    d = 2 * EARTH_NM * np.arcsin(np.sqrt(np.clip(a, 0, 1)))
+    y = np.sin(dl) * np.cos(p2)
+    x = math.cos(p1) * np.sin(p2) - math.sin(p1) * np.cos(p2) * np.cos(dl)
+    return d, np.degrees(np.arctan2(y, x)) % 360
+
+
+def round_coord(v):
+    return round(round(float(v) / PRIVACY_ROUND_DEG) * PRIVACY_ROUND_DEG, 1)
+
+
+# ----------------------------------------------------------------------------- responses
+def build(feed: Feed, sel, lead, want_path, center=None):
+    """sel(lat, lon, alt, valid) -> boolean mask. Returns adsb.lol-style document."""
+    t0 = time.time()
+    with feed.lock:
+        dt = t0 - feed.gen + lead
+        lat, lon, alt, sig, valid = feed.at(dt)
+        mask = valid & sel(lat, lon)
+        idx = np.nonzero(mask)[0]
+        if center is not None and len(idx):
+            dst, dirn = dist_dir(center[0], center[1], lat[idx], lon[idx])
+            order = np.argsort(dst)
+            idx, dst, dirn = idx[order], dst[order], dirn[order]
+        ac = []
+        for k, i in enumerate(idx):
+            m = feed.meta[i]
+            seen = float(feed.age[i] + max(dt, 0))
+            rec = {"hex": m.get("hex"), "type": "forecast", "flight": m.get("flight"),
+                   "r": m.get("r"), "t": m.get("t"), "desc": m.get("desc"), "ownOp": m.get("ownOp"),
+                   "squawk": m.get("squawk"), "category": m.get("category"), "emergency": m.get("emergency"),
+                   "lat": round(float(lat[i]), 5), "lon": round(float(lon[i]), 5),
+                   "alt_baro": "ground" if feed.ground[i] else int(alt[i]),
+                   "gs": m.get("gs"), "track": m.get("track"), "baro_rate": m.get("vr"),
+                   "seen_pos": round(seen, 1), "seen": round(seen, 1),
+                   "forecast": {"sigma_nm": round(float(sig[i]), 2), "phase": m.get("phase"),
+                                "route": m.get("route"), "lead_s": lead}}
+            if m.get("flags"):
+                rec["flags"] = m["flags"]
+            if center is not None:
+                rec["dst"] = round(float(dst[k]), 2)
+                rec["dir"] = round(float(dirn[k]), 1)
+            if want_path:
+                pts = []
+                for j, ld in enumerate(feed.leads):
+                    rel = ld - (t0 - feed.gen)
+                    if rel >= 0 and (ld <= feed.path_max or feed.age[i] + ld <= feed.max_stale) and ld <= feed.arrive[i] + ARRIVED_GRACE_S:
+                        pts.append([round(float(rel), 1), float(feed.lat[i, j]), float(feed.lon[i, j]),
+                                    int(feed.alt[i, j]), round(float(feed.sig[i, j]), 2)])
+                rec["path"] = pts
+                if np.isfinite(feed.arrive[i]):
+                    rec["forecast"]["arrive_s"] = round(float(feed.arrive[i] - (t0 - feed.gen)), 1)
+            ac.append({k2: v for k2, v in rec.items() if v is not None})
+        age = t0 - feed.gen
+        attribution = feed.attribution
+    now_ms = int(t0 * 1000)
+    doc = {"ac": ac, "msg": "No error", "now": now_ms, "total": len(ac), "ctime": now_ms,
+           "ptime": int((time.time() - t0) * 1000), "feed_age_s": round(age, 1),
+           "attribution": attribution}
+    if age > STALE_WARN_S:
+        doc["stale"] = True
+    return doc
+
+
+# ----------------------------------------------------------------------------- HTTP
+NUM = r"(-?\d+(?:\.\d+)?)"
+ROUTES = [
+    (re.compile(rf"^/v2/lat/{NUM}/lon/{NUM}/dist/{NUM}/?$"), "point"),
+    (re.compile(rf"^/v2/point/{NUM}/{NUM}/{NUM}/?$"), "point"),
+    (re.compile(rf"^/v2/box/{NUM}/{NUM}/{NUM}/{NUM}/?$"), "box"),
+    (re.compile(r"^/v2/all/?$"), "all"),
+    (re.compile(r"^/v2/hex/([0-9a-fA-F,]{6,})/?$"), "hex"),
+    (re.compile(r"^/v2/callsign/([A-Za-z0-9,]{2,})/?$"), "callsign"),
+    (re.compile(r"^/v2/reg/([A-Za-z0-9\-,]{2,})/?$"), "reg"),
+    (re.compile(r"^/health/?$"), "health"),
+]
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "TrafficFeed/1.0"
+    feed: Feed = None
+    cache: dict = {}
+    cache_lock = threading.Lock()
+
+    def log_message(self, fmt, *args):      # privacy: no access log, ever
+        pass
+
+    def log_error(self, fmt, *args):
+        pass
+
+    def _send(self, code, doc=None, body=None, max_age=2):
+        if body is None:
+            body = json.dumps(doc, separators=(",", ":")).encode()
+        gz = "gzip" in (self.headers.get("Accept-Encoding") or "")
+        if gz:
+            body = gzip.compress(body, 5)
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", f"public, max-age={max_age}" if code == 200 else "no-store")
+        if gz:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Max-Age", "86400")
+        self.end_headers()
+
+    def do_GET(self):
+        try:
+            self._get()
+        except Exception as e:                      # never echo the URL (it may hold a location)
+            logging.error("request failed: %s", type(e).__name__)
+            self._send(500, {"msg": "internal error"})
+
+    def _get(self):
+        u = urlsplit(self.path)
+        q = parse_qs(u.query)
+        feed = self.feed
+        feed.refresh()
+        try:
+            lead = float(q.get("lead", ["0"])[0])
+        except ValueError:
+            return self._send(400, {"msg": "lead must be a number of seconds"})
+        lead = float(min(max(lead, 0), MAX_LEAD_S))
+        want_path = q.get("path", ["0"])[0] in ("1", "true", "yes")
+        for rx, kind in ROUTES:
+            m = rx.match(u.path)
+            if m:
+                break
+        else:
+            return self._send(404, {"msg": "unknown endpoint; see /health and the README"})
+
+        if kind == "health":
+            age = time.time() - feed.gen if feed.gen else None
+            return self._send(200 if age is not None and age < STALE_FAIL_S else 503,
+                              {"aircraft": feed.n, "feed_age_s": None if age is None else round(age, 1),
+                               "leads": feed.leads.tolist()}, max_age=0)
+        if not feed.gen or time.time() - feed.gen > STALE_FAIL_S:
+            return self._send(503, {"msg": "traffic feed unavailable"}, max_age=0)
+
+        # Build a cache key from the *privacy-rounded* request only.
+        center = None
+        if kind == "point":
+            lat, lon, r = (float(x) for x in m.groups())
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180) or r <= 0:
+                return self._send(400, {"msg": "bad coordinates"})
+            lat, lon = round_coord(lat), round_coord(lon)          # privacy rounding, immediately
+            r = min(r, MAX_RADIUS_NM)
+            rp = r + ROUND_PAD_NM
+            center = (lat, lon)
+            key = ("p", lat, lon, round(r, 1))
+            sel = lambda la, lo: dist_dir(lat, lon, la, lo)[0] <= rp
+        elif kind == "box":
+            s_, n_, w_, e_ = (float(x) for x in m.groups())
+            step = PRIVACY_ROUND_DEG
+            s_, w_ = math.floor(s_ / step) * step, math.floor(w_ / step) * step
+            n_, e_ = math.ceil(n_ / step) * step, math.ceil(e_ / step) * step
+            if s_ >= n_ or w_ >= e_:
+                return self._send(400, {"msg": "box must be south/north/west/east with south<north, west<east"})
+            key = ("b", round(s_, 1), round(n_, 1), round(w_, 1), round(e_, 1))
+            sel = lambda la, lo: (la >= s_) & (la <= n_) & (lo >= w_) & (lo <= e_)
+        elif kind == "all":
+            key = ("a",)
+            sel = lambda la, lo: np.ones(len(la), bool)
+        else:
+            vals = [v.strip().upper() for v in m.group(1).split(",") if v.strip()][:100]
+            index = {"hex": feed.by_hex, "callsign": feed.by_call, "reg": feed.by_reg}[kind]
+            if kind == "hex":
+                vals = [v.lower() for v in vals]
+            want = {index[v] for v in vals if v in index}
+            key = (kind, tuple(sorted(vals)))
+            sel = lambda la, lo: np.isin(np.arange(len(la)), list(want))
+
+        ckey = key + (round(lead), want_path, int(time.time() / CACHE_TTL_S), feed.mtime)
+        with self.cache_lock:
+            hit = self.cache.get(ckey)
+        if hit is None:
+            hit = json.dumps(build(feed, sel, lead, want_path, center), separators=(",", ":")).encode()
+            with self.cache_lock:
+                if len(self.cache) > CACHE_MAX:
+                    self.cache.clear()
+                self.cache[ckey] = hit
+        return self._send(200, body=hit)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--feed", default="feed.json", help="feed file written by adsb_forecaster.py")
+    ap.add_argument("--host", default="127.0.0.1", help="bind address (keep 127.0.0.1 behind nginx)")
+    ap.add_argument("--port", type=int, default=8090)
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    Handler.feed = Feed(args.feed)
+    Handler.feed.refresh()
+    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    srv.daemon_threads = True
+    logging.info("traffic feed on http://%s:%d (feed: %s, %d aircraft)", args.host, args.port, args.feed,
+                 Handler.feed.n)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

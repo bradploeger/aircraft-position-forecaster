@@ -34,7 +34,8 @@ Files
 
 Requires: Python 3.9+, numpy; for SWIM also solace-pubsubplus.
 Run:  python3 adsb_forecaster.py          (python3 adsb_forecaster.py --help for options)
-adsb.lol: ODbL data, load-based rate limits; set ADSBLOL_API_KEY if a key becomes required.
+adsb.lol: ODbL data, load-based rate limits; set ADSBLOL_API_KEY (sent as x-api-key) and
+ADSBLOL_DAILY_BUDGET to the key's daily quota.
 """
 from __future__ import annotations
 import os, io, re, csv, gzip, json, math, time, random, sqlite3, logging, argparse, threading, urllib.request, urllib.error
@@ -65,7 +66,8 @@ MIN_INTERVAL_S = 1.0           # never faster than this (override with --min-int
 MAX_INTERVAL_S = 60.0
 QUERY_JITTER_NM = 3.0          # Gaussian noise (std dev, NM) added to each query point; 0 = off
 TIME_JITTER = 0.15             # Gaussian noise on the wait between queries (fraction of interval); 0 = off
-DAILY_BUDGET = 500             # adsb.lol queries allowed per UTC day (their quota without a key); 0 = no limit
+DAILY_BUDGET = int(os.environ.get("ADSBLOL_DAILY_BUDGET") or 500)   # per UTC day; 500 = adsb.lol's keyless quota
+
 BUDGET_BURST = 20              # queries that can go out back to back when someone starts looking
 DEMAND_PATH = "demand.json"    # written by feed_server.py: which circles people are viewing
 MIN_REVISIT_S = 20.0           # never the same circle more than once per 20 s
@@ -800,7 +802,7 @@ class Forecaster:
         url = API_URL.format(lat=lat, lon=lon, r=RADIUS_NM)
         headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
         if os.environ.get("ADSBLOL_API_KEY"):
-            headers["api-key"] = os.environ["ADSBLOL_API_KEY"]
+            headers["x-api-key"] = os.environ["ADSBLOL_API_KEY"].strip()
         req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=15) as r:
             return json.loads(r.read().decode())

@@ -28,7 +28,8 @@ Data the repo doesn't include (it's large or updated monthly):
 - **`aircraft_db.sqlite`** is downloaded automatically (tar1090-db) and refreshed weekly.
 
 Run with `python3 adsb_forecaster.py` and `python3 feed_server.py --feed feed.json --port 8090`
-(each has `--help`). Set `ADSBLOL_API_KEY` if adsb.lol requires a key.
+(each has `--help`). With an adsb.lol key, put `ADSBLOL_API_KEY=...` and `ADSBLOL_DAILY_BUDGET=1000` (the key's quota) in
+`/etc/adsb-forecaster.env` (mode 600); the systemd unit reads it. Never commit the key.
 
 ## Saving adsb.lol queries
 

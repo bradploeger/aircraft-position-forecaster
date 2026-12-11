@@ -21,5 +21,6 @@ industry_ladd.txt
 
 __pycache__/
 .venv/
+venv/
 .idea/
 *.zip

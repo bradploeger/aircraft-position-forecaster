@@ -1,22 +1,29 @@
 """
 Query circles shared by adsb_forecaster.py and feed_server.py, and the demand file that links them.
 
-The forecaster polls adsb.lol one 250 NM circle at a time: 20 coverage circles that together cover the
-lower 48, plus a terminal-area circle at each busy hub. The feed server notes which circle each traffic
-request falls in, and the forecaster only polls circles that people have recently asked about.
+The forecaster polls adsb.lol one 250 NM circle at a time, from 21 circles that together cover the lower
+48 (with the Florida Keys and the Channel Islands). They are placed so that no circle's edge crosses any
+hub's 40 NM terminal area: each terminal area is wholly inside a circle or wholly outside it, so one
+query always refreshes a hub's whole terminal area. (No layout of 19 or 20 circles meeting that rule was
+found; 19 is the minimum without it.) The hubs are not queried separately.
 
-Privacy: demand is recorded as a circle name and a time, never as coordinates. A coverage circle is
-hundreds of miles across and a terminal circle 80 NM, so this says far less than the 0.1-degree rule allows.
+The feed server notes which circle each traffic request falls in (for a request inside a hub's terminal
+area, the circle that holds that whole area), and the forecaster only polls circles that people have
+recently asked about.
+
+Privacy: demand is recorded as a circle name and a time, never as coordinates. A circle is 500 NM
+across, so this says far less than the 0.1-degree rule allows.
 """
 from __future__ import annotations
 import os, json, math, time, threading
 
 COVERAGE_CENTERS = [
-    (46.699, -119.191), (40.726, -121.811), (35.753, -118.852), (47.809, -108.517),
-    (41.429, -112.260), (34.450, -111.383), (42.727, -103.944), (38.365, -103.779),
-    (32.569, -102.932), (47.604, -96.774), (41.962, -95.164), (35.673, -95.146),
-    (29.781, -96.449), (32.587, -88.503), (44.641, -87.458), (39.511, -86.534),
-    (40.185, -78.047), (34.723, -80.351), (28.024, -82.136), (43.908, -71.407),
+    (45.289, -121.138), (46.826, -113.263), (46.136, -104.194), (45.717, -96.131),
+    (46.800, -89.200), (45.200, -71.200), (39.200, -120.000), (40.838, -111.882),
+    (39.600, -102.800), (39.600, -93.600), (42.358, -85.238), (40.000, -77.200),
+    (33.654, -116.016), (34.400, -108.400), (32.800, -104.400), (35.600, -97.200),
+    (32.800, -90.400), (35.600, -85.200), (34.400, -80.400), (29.600, -97.200),
+    (28.400, -82.800),
 ]
 HUB_CENTERS = {
     "NYC": (40.70, -73.95), "CHI": (41.90, -87.80), "ATL": (33.64, -84.43),
@@ -28,10 +35,11 @@ HUB_CENTERS = {
     "PHL": (39.87, -75.24),
 }
 TERMINAL_RADIUS_NM = 40
+QUERY_RADIUS_NM = 250
+LAYOUT = "21nc-2026-12"            # changes when the circles move; saved state for other layouts is discarded
 
-# name -> (lat, lon): coverage circles are C1..C20
+# name -> (lat, lon): the query circles, C1..C21
 CIRCLES = {f"C{i + 1}": c for i, c in enumerate(COVERAGE_CENTERS)}
-CIRCLES.update(HUB_CENTERS)
 
 DEMAND_WINDOW_S = 15 * 60     # a circle with no request for this long is not polled at all
 DEMAND_TAU_S = 300.0          # request counts fade with this time constant
@@ -44,12 +52,23 @@ def _dist_nm(lat1, lon1, lat2, lon2):
     return 2 * 3440.065 * math.asin(math.sqrt(min(1.0, a)))
 
 
+def _hub_circle(hub: str) -> str:
+    """The circle that holds the hub's whole terminal area (the one centred nearest the hub, if several)."""
+    la, lo = HUB_CENTERS[hub]
+    inside = [k for k, c in CIRCLES.items() if _dist_nm(la, lo, *c) <= QUERY_RADIUS_NM - TERMINAL_RADIUS_NM]
+    return min(inside or CIRCLES, key=lambda k: _dist_nm(la, lo, *CIRCLES[k]))
+
+
+HUB_CIRCLE = {h: _hub_circle(h) for h in HUB_CENTERS}
+
+
 def circle_for(lat: float, lon: float) -> str:
-    """The terminal-area circle a point is inside (the nearest hub if more than one), else the nearest coverage circle."""
+    """The query circle for a request: inside a hub's terminal area, the circle holding that whole area;
+    otherwise the circle centred nearest the point (which always contains it)."""
     hub = min(HUB_CENTERS, key=lambda k: _dist_nm(lat, lon, *HUB_CENTERS[k]))
     if _dist_nm(lat, lon, *HUB_CENTERS[hub]) <= TERMINAL_RADIUS_NM:
-        return hub
-    return min((k for k in CIRCLES if k[0] == "C" and k[1:].isdigit()), key=lambda k: _dist_nm(lat, lon, *CIRCLES[k]))
+        return HUB_CIRCLE[hub]
+    return min(CIRCLES, key=lambda k: _dist_nm(lat, lon, *CIRCLES[k]))
 
 
 class DemandRecorder:

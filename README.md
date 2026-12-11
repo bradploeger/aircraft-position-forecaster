@@ -8,7 +8,7 @@ through `https://ads-b.arkturis.com`.
 |---|---|
 | `adsb_forecaster.py` | Polls adsb.lol 250 NM circles (self-tuning rate), tracks every aircraft, forecasts paths from FAA route data, detects landings, filters LADD aircraft, writes `feed.json` every 5 s |
 | `swim_ingest.py` | FAA SWIM (SCDS) ingest: SFDPS and TFMS flight plans, routes, assigned altitudes and radar positions; NASR fix/airway lookup; IndustryLADD list |
-| `circles.py` | The query circles (20 coverage, 19 terminal areas) and the demand file shared by the other two |
+| `circles.py` | The 21 query circles, the 19 hub terminal areas, and the demand file shared by the other two |
 | `feed_server.py` | HTTP API over `feed.json`, in the adsb.lol v2 format (`/v2/point/...`, `/v2/box/...`, `/v2/all`, `/v2/hex/...`, `/health`; `?path=1`, `?lead=`) |
 | `deploy/` | systemd units and the nginx location block |
 
@@ -36,8 +36,9 @@ Run with `python3 adsb_forecaster.py` and `python3 feed_server.py --feed feed.js
 adsb.lol allows 500 queries a day without a key (more with a feeder or sponsor key), so the forecaster only
 polls where someone is looking:
 
-- `feed_server.py` notes the circle each `/v2/point` or `/v2/box` request falls in (the terminal-area circle
-  if it's inside one, otherwise the nearest coverage circle) and writes `demand.json`. `/v2/all` and
+- `feed_server.py` notes the circle each `/v2/point` or `/v2/box` request falls in (for a request inside a hub's
+  40 NM terminal area, the circle that holds that whole area; otherwise the circle centred nearest it) and writes
+  `demand.json`. `/v2/all` and
   hex/callsign/registration lookups don't count.
 - `adsb_forecaster.py` never polls a circle with no request in the last 15 minutes, however stale its
   traffic. Among the rest it picks the biggest uncertainty reduction, weighted by how much each circle is
@@ -57,6 +58,17 @@ Request coordinates are rounded to 0.1° and nothing writes an access log, so no
 
 adsb.lol data is ODbL (share-alike, attribution). FAA SWIM data may be redistributed in derived form but not
 described as FAA data, isn't for operational (NAS-impacting) use, and requires honouring the LADD list.
+## Query circles
+
+adsb.lol answers one 250 NM circle per query. 21 circles cover the lower 48, the Florida Keys and the
+Channel Islands (no point more than 248.3 NM from a centre), placed so that no circle's edge crosses any
+hub's 40 NM terminal area: each terminal area is wholly inside a circle or wholly outside it, so one query
+refreshes a hub's whole terminal area, and several hubs share one query (New York, Philadelphia and
+Washington; Los Angeles, Las Vegas and Phoenix; Orlando and South Florida; Chicago and Detroit). Without
+that rule 19 circles would be enough; no layout of 19 or 20 meeting it was found.
+
+![Query circles](docs/query-circles.png)
+
 ## SkyTag-only demand
 
 Only SkyTag decides where adsb.lol is queried. SkyTag sends `X-SkyTag-Auth: v1.<code>` with each

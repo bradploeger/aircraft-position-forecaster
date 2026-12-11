@@ -48,7 +48,7 @@ from collections import deque
 from dataclasses import dataclass, replace
 import numpy as np
 
-from circles import COVERAGE_CENTERS, HUB_CENTERS, TERMINAL_RADIUS_NM, CIRCLES, read_demand
+from circles import HUB_CENTERS, TERMINAL_RADIUS_NM, CIRCLES, LAYOUT, read_demand
 
 try:
     import swim_ingest as swim_mod
@@ -758,8 +758,8 @@ class Forecaster:
         self.err = ErrorModel()
         self.clock = clock
         self.fetch = fetch or self._fetch_http
-        self.cands = [Candidate(f"C{i+1}", la, lo) for i, (la, lo) in enumerate(COVERAGE_CENTERS)]
-        self.cands += [Candidate(k, la, lo) for k, (la, lo) in HUB_CENTERS.items()]
+        # the query circles (see circles.py); hub terminal areas each sit wholly inside one of them
+        self.cands = [Candidate(k, la, lo) for k, (la, lo) in CIRCLES.items()]
         self.rate = RateController(floor=min_interval)
         self.budget = QueryBudget(DAILY_BUDGET, clock=clock)
         self.demand_path = DEMAND_PATH         # "" = poll everywhere, as before demand weighting
@@ -1171,6 +1171,7 @@ class Forecaster:
     # -- persistence
     def state(self):
         return {"version": STATE_VERSION,
+                "layout": LAYOUT,
                 "candidates": {c.name: {"last_t": c.last_t, "new_rate": c.new_rate, "expected": c.expected}
                                for c in self.cands},
                 "error_model": self.err.to_json(),
@@ -1214,8 +1215,9 @@ class Forecaster:
                 self.call_hex[tr.flight] = (tr.hex, tr.t)
             n += 1
         st = doc.get("state") or {}
+        saved = (st.get("candidates") or {}) if st.get("layout") == LAYOUT else {}   # circles moved: start fresh
         for c in self.cands:
-            cs = (st.get("candidates") or {}).get(c.name)
+            cs = saved.get(c.name)
             if cs:
                 c.last_t, c.new_rate, c.expected = float(cs["last_t"]), float(cs["new_rate"]), float(cs["expected"])
         if st.get("error_model"):

@@ -57,6 +57,20 @@ Request coordinates are rounded to 0.1° and nothing writes an access log, so no
 
 adsb.lol data is ODbL (share-alike, attribution). FAA SWIM data may be redistributed in derived form but not
 described as FAA data, isn't for operational (NAS-impacting) use, and requires honouring the LADD list.
+## SkyTag-only demand
+
+Only SkyTag decides where adsb.lol is queried. SkyTag sends `X-SkyTag-Auth: v1.<code>` with each
+request, where the code is an 8-digit TOTP (RFC 6238, HMAC-SHA1, 30 s steps) of a secret shared by
+every copy of the app, so it identifies no one. `feed_server.py` counts a request as demand only when
+the code is valid (one 30 s step of clock drift allowed either way). Every request is still answered.
+
+Put the secret (hex) in `/etc/adsb-forecaster.env`, which `traffic-feed.service` reads:
+
+    SKYTAG_AUTH_SECRETS=v1=<hex secret>
+
+Without it, every request counts as demand, as before. To change secrets later, release an app
+version that sends `v2.` codes and list both: `v1=<old>,v2=<new>`.
+
 ## What gets published
 
 Forecasts come only from FAA data. An aircraft following its FAA (SWIM) flight-plan route is

@@ -32,6 +32,11 @@ and this server writes no access log at all. Configure nginx with access_log off
 these paths too (see the deployment notes). Distances ("dst"/"dir") are measured from
 the rounded point; clients should compute exact geometry from their own position.
 
+SkyTag requests carry header X-SkyTag-Auth: v1.<code>, where code is an 8-digit TOTP (RFC 6238:
+HMAC-SHA1, 30 s steps) of a secret every copy of the app shares, so the code identifies no one. With
+SKYTAG_AUTH_SECRETS set ("v1=<hex secret>[,v2=...]"), only requests with a valid code count as demand;
+everyone still gets an answer. Without it, every request counts.
+
 Demand: each /v2/point, /v2/lat and /v2/box request adds one count to the circle its (rounded) centre
 falls in, and those counts go to demand.json, which tells adsb_forecaster.py where to poll. Only the
 circle's name and the time are kept. /v2/all and the hex/callsign/reg lookups carry no location and
@@ -41,7 +46,7 @@ Run:  python3 feed_server.py --feed feed.json --port 8090
 Requires: Python 3.9+, numpy
 """
 from __future__ import annotations
-import os, re, json, math, time, gzip, logging, argparse, threading
+import os, re, hmac, json, math, time, gzip, hashlib, logging, argparse, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 import numpy as np
@@ -59,6 +64,47 @@ CACHE_TTL_S = 1.0           # identical requests within this window share one re
 CACHE_MAX = 4000
 ARRIVED_GRACE_S = 120        # keep a flight this long after its forecast arrival, then drop it
 OBSERVED_MAX_S = 120         # aircraft without FAA route data: shown at their last real position this long
+AUTH_HEADER = "X-SkyTag-Auth"
+AUTH_STEP_S = 30             # TOTP time step
+AUTH_DIGITS = 8
+AUTH_DRIFT_STEPS = 1         # accept one step either side for phone clock drift
+
+
+# ----------------------------------------------------------------------------- SkyTag request signing
+def load_auth_secrets(value=None):
+    """SKYTAG_AUTH_SECRETS="v1=<hex>,v2=<hex>" -> {"v1": bytes, ...}. Bad entries are skipped."""
+    value = os.environ.get("SKYTAG_AUTH_SECRETS", "") if value is None else value
+    out = {}
+    for part in value.split(","):
+        ver, _, hexkey = part.strip().partition("=")
+        try:
+            key = bytes.fromhex(hexkey.strip())
+        except ValueError:
+            continue
+        if ver.strip() and len(key) >= 16:
+            out[ver.strip()] = key
+    return out
+
+
+def totp(secret: bytes, step: int, digits: int = AUTH_DIGITS) -> str:
+    """RFC 6238 TOTP (HMAC-SHA1, dynamic truncation) for one 30 s step."""
+    h = hmac.new(secret, step.to_bytes(8, "big"), hashlib.sha1).digest()
+    o = h[-1] & 0x0F
+    n = int.from_bytes(h[o:o + 4], "big") & 0x7FFFFFFF
+    return str(n % 10 ** digits).zfill(digits)
+
+
+def check_auth(header, secrets, now=None) -> bool:
+    """True if header is a valid TOTP for the current 30 s step (or one either side, for clock drift)."""
+    if not header or not secrets:
+        return False
+    version, _, code = header.strip().partition(".")
+    secret = secrets.get(version)
+    if secret is None or len(code) != AUTH_DIGITS or not code.isdigit():
+        return False
+    step = int((time.time() if now is None else now) // AUTH_STEP_S)
+    return any(hmac.compare_digest(code, totp(secret, step + d))
+               for d in range(-AUTH_DRIFT_STEPS, AUTH_DRIFT_STEPS + 1))
 
 
 # ----------------------------------------------------------------------------- feed
@@ -230,6 +276,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "TrafficFeed/1.0"
     feed: Feed = None
     demand: DemandRecorder = None
+    auth: dict = {}                         # version -> secret; empty = count every request as demand
     cache: dict = {}
     cache_lock = threading.Lock()
 
@@ -344,8 +391,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
     def _wanted(self, lat, lon):
-        if self.demand is not None and -90 <= lat <= 90 and -180 <= lon <= 180:
-            self.demand.record(circle_for(lat, lon))
+        if self.demand is None or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            return
+        # Only SkyTag decides where adsb.lol is queried: unsigned requests are answered but not counted.
+        # The header is checked and dropped; it is never stored or logged.
+        if self.auth and not check_auth(self.headers.get(AUTH_HEADER), self.auth):
+            return
+        self.demand.record(circle_for(lat, lon))
 
 
 def _flush_loop(rec):
@@ -366,6 +418,11 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     Handler.feed = Feed(args.feed)
     Handler.feed.refresh()
+    Handler.auth = load_auth_secrets()
+    if Handler.auth:
+        logging.info("demand: only SkyTag requests (valid TOTP) count (keys: %s)", ", ".join(sorted(Handler.auth)))
+    else:
+        logging.warning("SKYTAG_AUTH_SECRETS not set: every request counts as demand")
     dpath = os.path.join(os.path.dirname(os.path.abspath(args.feed)), "demand.json") if args.demand is None else args.demand
     if dpath:
         Handler.demand = DemandRecorder(dpath)

@@ -30,8 +30,9 @@ ADS-B position forecaster for the lower 48 (adsb.lol v2 API + optional FAA SWIM)
 
 Files
   positions.json         internal: every tracked aircraft + raw fixes + scheduler state
-                         (reloaded at startup to resume tracking)
-  public_positions.json  for SkyTag / public use: LADD aircraft removed, no internal state
+                         (reloaded at startup to resume tracking; written every STATE_SAVE_EVERY_S)
+  public_positions.json  LADD aircraft removed, no internal state (written every STATE_SAVE_EVERY_S;
+                         live traffic is served from feed.json by feed_server.py)
   aircraft_info.json     per-aircraft details keyed by ICAO hex
   aircraft_db.sqlite     type / registration / LADD flag per airframe (downloaded, refreshed weekly)
   swim_plans.json        flight plan cache (written by swim_ingest.py)
@@ -77,6 +78,7 @@ BUDGET_BURST = 20              # queries that can go out back to back when someo
 DEMAND_PATH = "demand.json"    # written by feed_server.py: which circles people are viewing
 MIN_REVISIT_S = 20.0           # never the same circle more than once per 20 s
 INFO_SAVE_EVERY_S = 60.0
+STATE_SAVE_EVERY_S = 30.0      # positions.json / public_positions.json (resume state, not read live)
 FEED_EVERY_S = 5.0             # how often feed.json (for feed_server.py) is rewritten
 FEED_LEADS = (0, 30, 60, 120, 180, 300, 450, 600, 750, 900, 1200, 1500, 1800)   # forecast path points (s after 'generated')
 RADIUS_NM = 250
@@ -226,6 +228,23 @@ def predict_many(tracks: list[Track], t_target: np.ndarray):
         alt = np.where(live, np.clip(new_alt, 0, top), alt)
         elapsed = elapsed + dt
     return lat, lon, alt
+
+
+def altitude_many(tracks: list[Track], t_target: np.ndarray):
+    """Altitude part of predict_many, in closed form: the same result without stepping the horizontal
+    motion. Used for aircraft whose position comes from their FAA route, where only the altitude of the
+    dead-reckoning forecast is kept."""
+    if not tracks:
+        return np.zeros(0)
+    alt = np.array([t.alt for t in tracks], float); vr = np.array([t.vr for t in tracks], float)
+    sel = np.array([t.sel_alt for t in tracks], float); gnd = np.array([t.on_ground for t in tracks])
+    horizon = np.clip(np.asarray(t_target, float) - np.array([t.t for t in tracks]), 0, MAX_STALE_S + PATH_MAX_S)
+    vr = np.where(gnd | (np.abs(vr) > MAX_VR_FPM), 0, vr)
+    top = np.maximum(alt, MAX_ALT_FT)
+    new_alt = alt + vr * horizon / 60.0
+    has_sel = ~np.isnan(sel)
+    cap = has_sel & (((vr > 0) & (alt <= sel) & (new_alt > sel)) | ((vr < 0) & (alt >= sel) & (new_alt < sel)))
+    return np.clip(np.where(cap, sel, new_alt), 0, top)
 
 
 # ----------------------------------------------------------------------------- error model
@@ -441,6 +460,7 @@ class Runways:
                                  float(haversine_nm(a[1], a[2], b[1], b[2]))))
         self.apt = np.array([r[0] for r in rows])
         self.lat, self.lon, self.elev, self.brg, self.len = (np.array([r[k] for r in rows], float) for k in range(1, 6))
+        self.max_elev = float(self.elev.max()) if len(self.elev) else 0.0
         if rows:
             logging.info("runways: %d runway ends", len(rows))
         else:
@@ -459,6 +479,9 @@ def forecast_landing(tr: Track, rw: Runways, dep="", arr=""):
     """Set tr.end / tr.land: when, and if it is lined up with a runway where, the aircraft should land."""
     tr.end, tr.land = math.inf, None
     if tr.on_ground or tr.vr > 300 or not len(rw.lat):
+        return
+    # Every check below needs the aircraft within 8,000 ft of a runway's elevation, except a descent (vr < -200).
+    if tr.vr >= -200 and tr.alt - rw.max_elev >= 8000:
         return
     dep, arr = (x[1:] if len(x) == 4 and x[0] == "K" else x for x in (dep or "", arr or ""))
     i, n, e = rw.nearby(tr.lat, tr.lon, 30.0)
@@ -819,12 +842,22 @@ class Forecaster:
 
     def predict(self, trs, t_target, force=None):
         """force=None: best method per aircraft; 'dr' or 'route' to force one (for A/B)."""
-        lat, lon, alt = predict_many(trs, t_target)
+        t_target = np.asarray(t_target, float)
         if force == "dr":
-            return lat, lon, alt
-        for i, tr in enumerate(trs):
-            if tr.route is None or (force is None and not self.use_route(tr)):
-                continue
+            return predict_many(trs, t_target)
+        # Dead reckoning (stepped, the expensive part) only for aircraft that use it. Aircraft on their
+        # route take their position from the route and only the altitude, which has a closed form.
+        on_route = [tr.route is not None and (force == "route" or self.use_route(tr)) for tr in trs]
+        dr = [i for i, r in enumerate(on_route) if not r]
+        rt = [i for i, r in enumerate(on_route) if r]
+        n = len(trs)
+        lat, lon, alt = np.zeros(n), np.zeros(n), np.zeros(n)
+        if dr:
+            lat[dr], lon[dr], alt[dr] = predict_many([trs[i] for i in dr], t_target[dr])
+        if rt:
+            alt[rt] = altitude_many([trs[i] for i in rt], t_target[rt])
+        for i in rt:
+            tr = trs[i]
             h = float(np.clip(t_target[i] - tr.t, 0, MAX_STALE_S + PATH_MAX_S))
             lat[i], lon[i] = swim_mod.along_path(tr.route, path_distance(tr.gs, tr.accel, h))
         for i, tr in enumerate(trs):
@@ -1325,15 +1358,17 @@ class Forecaster:
     def _loop(self, out_path, lead_s, info_path, public_path, feed_path="feed.json"):
         next_t = self.clock()
         last_info_save = last_log = self.clock()
-        last_feed = 0.0
+        last_feed = last_state = 0.0
         while True:
             self.step()
             now = self.clock()
-            snap = self.snapshot(now, lead_s)
-            self._write(out_path, {"generated": now, "lead_s": lead_s, "aircraft": snap, "state": self.state()})
-            self._write(public_path, {"generated": now, "lead_s": lead_s,
-                                      "attribution": "Contains data from adsb.lol (ODbL)",
-                                      "aircraft": self.public_snapshot(snap)})
+            if now - last_state >= STATE_SAVE_EVERY_S:
+                snap = self.snapshot(now, lead_s)
+                self._write(out_path, {"generated": now, "lead_s": lead_s, "aircraft": snap, "state": self.state()})
+                self._write(public_path, {"generated": now, "lead_s": lead_s,
+                                          "attribution": "Contains data from adsb.lol (ODbL)",
+                                          "aircraft": self.public_snapshot(snap)})
+                last_state = now
             if feed_path and now - last_feed >= FEED_EVERY_S:
                 self._write(feed_path, self.feed(now)); last_feed = now
             if now - last_info_save >= INFO_SAVE_EVERY_S:

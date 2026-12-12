@@ -84,6 +84,7 @@ def load_config(path="swim_config.json"):
 EARTH_NM = 3440.065
 PLAN_MAX_AGE_S = 24 * 3600         # forget plans not updated for a day
 PLANS_VERSION = 2                  # format of swim_plans.json
+PLANS_SAVE_EVERY_S = 600          # flight plans saved for restarts (SWIM resends what a restart misses)
 POS_MAX_AGE_S = 90                 # SWIM positions older than this are not used for gap filling
 XTD_MAX_NM = 8.0                   # max cross-track distance to count as "on route"
 TRACK_DIFF_MAX = 45.0              # max angle between aircraft track and route leg
@@ -513,30 +514,35 @@ def parse_sfdps(xml_text: str, store: FlightPlanStore):
     n = 0
     flights = find_all(root, "flight") or ([root] if local(root.tag) == "flight" else [])
     for fl in flights:
-        fid = find1(fl, "flightIdentification")
+        # first element of each tag in the flight, in document order: one pass instead of one per field
+        idx = {}
+        for e in fl.iter():
+            idx.setdefault(local(e.tag), e)
+        f1 = lambda *names: next((idx[n] for n in names if n in idx), None)
+        fid = f1("flightIdentification")
         cs = attr(fid, "aircraftIdentification")
         if not cs:
             continue
         src = (attr(fl, "source") or "").upper()
         ts = parse_time(attr(fl, "timestamp"))
         kw = {}
-        ad = find1(fl, "aircraftDescription")
-        kw["gufi"] = text(find1(fl, "gufi"))
+        ad = f1("aircraftDescription")
+        kw["gufi"] = text(f1("gufi"))
         kw["hex"] = adsb_address(fl) or norm_hex(attr(ad, "aircraftAddress", "modeSCode"))
         kw["actype"] = text(find1(ad, "icaoModelIdentifier")) if ad is not None else None
-        kw["dep"] = attr(find1(fl, "departure"), "departurePoint")
-        kw["arr"] = attr(find1(fl, "arrival"), "arrivalPoint")
+        kw["dep"] = attr(f1("departure"), "departurePoint")
+        kw["arr"] = attr(f1("arrival"), "arrivalPoint")
         for rt in find_all(fl, "route"):
             r = attr(rt, "nasRouteText", "rawRouteText", "routeText")
             if r:
                 kw["route"] = r
                 break
-        aa = find1(fl, "assignedAltitude")
+        aa = f1("assignedAltitude")
         if aa is not None:
             # 0 = no altitude to level at (VFR, or a block altitude)
             kw["assigned_alt"] = alt_uom(find1(aa, "simple", "vfrPlus")) or 0.0
         # radar track position (TH messages)
-        ep = find1(fl, "enRoute")
+        ep = f1("enRoute")
         pos = find1(ep, "position") if ep is not None else None
         if pos is not None:
             p = text(find1(pos, "pos"))
@@ -555,9 +561,9 @@ def parse_sfdps(xml_text: str, store: FlightPlanStore):
                             kw["pos_gs"] = kw.get("pos_gs") or math.hypot(vx, vy)
                 except ValueError:
                     pass
-        if src in ("DH",) or find1(fl, "actual") is not None and attr(find1(fl, "departure"), "departureTime"):
+        if src in ("DH",) or f1("actual") is not None and attr(f1("departure"), "departureTime"):
             kw["departed"] = ts
-        if src in ("CL", "AH_CANCEL") or find1(fl, "cancellation") is not None or \
+        if src in ("CL", "AH_CANCEL") or f1("cancellation") is not None or \
                 (attr(fl, "flightStatus") or "").upper() in ("CANCELLED", "COMPLETED"):
             kw["closed"] = True
         store.upsert(cs, **kw)
@@ -877,7 +883,7 @@ class SwimFusion:
             logging.warning("could not save flight plans: %s", e)
 
     def housekeeping(self, now):
-        if now - self._last_save > 120:
+        if now - self._last_save > PLANS_SAVE_EVERY_S:
             self.store.prune(now)
             self.save()
             self._last_save = now

@@ -93,3 +93,7 @@ dead-reckoned in a straight line. The forecaster still dead-reckons internally t
 and learn error rates, but those estimates are never published.
 
 Forecasts are estimates, not for navigation.
+
+## Manifesto
+
+I build every project by the principles in my personal manifesto on privacy, freedom, transparency and authenticity. The forecaster keeps no history: each new set of forecasts overwrites the last. Read the full text in [MANIFESTO.md](MANIFESTO.md) or at [bradploeger.com/manifesto](https://bradploeger.com/manifesto/).

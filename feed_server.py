@@ -2,7 +2,7 @@
 """
 Traffic feed web service for SkyTag and the Airspace 3D viewer.
 
-Reads feed.json written by adsb_forecaster.py (ADS-B + SWIM forecasts, LADD aircraft
+Reads feed.npz (or the older feed.json) written by adsb_forecaster.py (ADS-B + SWIM forecasts, LADD aircraft
 already removed) and serves it over HTTP in the same JSON shape as the adsb.lol /
 ADSBExchange v2 API, so existing clients only need a new base URL.
 
@@ -42,7 +42,7 @@ falls in, and those counts go to demand.json, which tells adsb_forecaster.py whe
 circle's name and the time are kept. /v2/all and the hex/callsign/reg lookups carry no location and
 count for nothing.
 
-Run:  python3 feed_server.py --feed feed.json --port 8090
+Run:  python3 feed_server.py --feed feed.npz --port 8090
 Requires: Python 3.9+, numpy
 """
 from __future__ import annotations
@@ -109,9 +109,13 @@ def check_auth(header, secrets, now=None) -> bool:
 
 # ----------------------------------------------------------------------------- feed
 class Feed:
-    """Loads feed.json when it changes and answers position queries."""
+    """Loads the feed (feed.npz or feed.json) when it changes and answers position queries."""
 
     def __init__(self, path):
+        # feed.npz (arrays, what adsb_forecaster.py writes now) or feed.json (older): given either name,
+        # whichever of the two was written most recently is used
+        root, ext = os.path.splitext(path)
+        self.paths = [path] + [root + e for e in (".npz", ".json") if e != ext]
         self.path = path
         self.mtime = None
         self.lock = threading.Lock()
@@ -131,24 +135,44 @@ class Feed:
         self.by_hex, self.by_call, self.by_reg = {}, {}, {}
 
     def refresh(self):
-        try:
-            m = os.stat(self.path).st_mtime
-        except OSError:
+        best = None
+        for p in self.paths:
+            try:
+                m = os.stat(p).st_mtime
+            except OSError:
+                continue
+            if best is None or m > best[1]:
+                best = (p, m)
+        if best is None:
             return
-        if m == self.mtime:
+        path, m = best
+        if m == self.mtime and path == self.path:
             return
+        cols = None
         try:
-            with open(self.path) as f:
-                doc = json.load(f)
-        except (OSError, json.JSONDecodeError):
+            if path.endswith(".npz"):
+                with np.load(path) as z:
+                    doc = json.loads(z["head"].tobytes())
+                    P, S = z["P"], z["S"]
+                    cols = {k: z[k] for k in ("age", "gs", "track", "vr", "ground", "fc", "arrive") if k in z.files}
+                meta = doc.get("aircraft", [])
+                leads = np.array(doc.get("leads", [0]), float)
+                L = len(leads)
+                if P.shape != (len(meta), L, 3):
+                    return
+            else:
+                with open(path) as f:
+                    doc = json.load(f)
+                ac = doc.get("aircraft", [])
+                leads = np.array(doc.get("leads", [0]), float)
+                L = len(leads)
+                ac = [a for a in ac if len(a.get("p", [])) == L]
+                P = np.array([a["p"] for a in ac], float).reshape(len(ac), L, 3)
+                S = np.array([a.get("s", [0] * L) for a in ac], float).reshape(len(ac), L)
+                meta = [{k: v for k, v in a.items() if k not in ("p", "s")} for a in ac]
+        except (OSError, ValueError, KeyError, EOFError):
             return                         # writer is mid-replace; try again next request
-        ac = doc.get("aircraft", [])
-        leads = np.array(doc.get("leads", [0]), float)
-        L = len(leads)
-        ac = [a for a in ac if len(a.get("p", [])) == L]
-        P = np.array([a["p"] for a in ac], float).reshape(len(ac), L, 3)
-        S = np.array([a.get("s", [0] * L) for a in ac], float).reshape(len(ac), L)
-        meta = [{k: v for k, v in a.items() if k not in ("p", "s")} for a in ac]
+        self.path = path
         by_hex = {a["hex"]: i for i, a in enumerate(meta) if a.get("hex")}
         by_call = {a["flight"].strip().upper(): i for i, a in enumerate(meta) if a.get("flight")}
         by_reg = {a["r"].upper(): i for i, a in enumerate(meta) if a.get("r")}
@@ -160,15 +184,19 @@ class Feed:
             self.attribution = doc.get("attribution", "")
             self.meta, self.n = meta, len(meta)
             self.lat, self.lon, self.alt, self.sig = P[:, :, 0], P[:, :, 1], P[:, :, 2], S
-            self.age = np.array([a.get("age", 0) for a in meta], float)
-            self.gs = np.array([a.get("gs") or 0 for a in meta], float)
-            self.trk = np.array([a.get("track") or 0 for a in meta], float)
-            self.vr = np.array([a.get("vr") or 0 for a in meta], float)
-            self.ground = np.array([bool(a.get("ground")) for a in meta])
-            # "fc" (forecast from FAA route data) is new; a feed written before it is treated as all-forecast
-            self.fc = np.array([bool(a.get("fc", True)) for a in meta])
+            if cols is not None and len(cols) == 7:            # feed.npz carries these as arrays already
+                self.age, self.gs, self.trk, self.vr = cols["age"], cols["gs"], cols["track"], cols["vr"]
+                self.ground, self.fc, self.arrive = cols["ground"], cols["fc"], cols["arrive"]
+            else:
+                self.age = np.array([a.get("age", 0) for a in meta], float)
+                self.gs = np.array([a.get("gs") or 0 for a in meta], float)
+                self.trk = np.array([a.get("track") or 0 for a in meta], float)
+                self.vr = np.array([a.get("vr") or 0 for a in meta], float)
+                self.ground = np.array([bool(a.get("ground")) for a in meta])
+                # "fc" (forecast from FAA route data) is new; a feed written before it is treated as all-forecast
+                self.fc = np.array([bool(a.get("fc", True)) for a in meta])
+                self.arrive = np.array([a["arrive"] if a.get("arrive") is not None else np.inf for a in meta], float)
             self.observed_max = float(doc.get("observed_max", OBSERVED_MAX_S))
-            self.arrive = np.array([a["arrive"] if a.get("arrive") is not None else np.inf for a in meta], float)
             self.by_hex, self.by_call, self.by_reg = by_hex, by_call, by_reg
 
     def at(self, dt):
@@ -408,7 +436,8 @@ def _flush_loop(rec):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--feed", default="feed.json", help="feed file written by adsb_forecaster.py")
+    ap.add_argument("--feed", default="feed.npz", help="feed file written by adsb_forecaster.py (feed.npz, or the older "
+                    "feed.json; whichever of the two is newer is read)")
     ap.add_argument("--host", default="127.0.0.1", help="bind address (keep 127.0.0.1 behind nginx)")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--demand", default=None,

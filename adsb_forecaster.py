@@ -22,7 +22,7 @@ ADS-B position forecaster for the lower 48 (adsb.lol v2 API + optional FAA SWIM)
       stops using route-following for any class of traffic where it is worse.
 - Learns error-vs-age curves per flight phase from re-observations.
 - Forecasts are kept for up to MAX_STALE_S (15 min).
-- What gets published (feed.json, public_positions.json) follows one rule: an aircraft gets a
+- What gets published (feed.npz, public_positions.json) follows one rule: an aircraft gets a
   forecast position and path only when it has FAA data (a SWIM flight-plan route it is
   following). Every other aircraft is reported where it was last actually seen, with the age of
   that report, for up to OBSERVED_MAX_S, and then not at all. Dead reckoning is still used
@@ -32,7 +32,7 @@ Files
   positions.json         internal: every tracked aircraft + raw fixes + scheduler state
                          (reloaded at startup to resume tracking; written every STATE_SAVE_EVERY_S)
   public_positions.json  LADD aircraft removed, no internal state (written every STATE_SAVE_EVERY_S;
-                         live traffic is served from feed.json by feed_server.py)
+                         live traffic is served from feed.npz by feed_server.py)
   aircraft_info.json     per-aircraft details keyed by ICAO hex
   aircraft_db.sqlite     type / registration / LADD flag per airframe (downloaded, refreshed weekly)
   swim_plans.json        flight plan cache (written by swim_ingest.py)
@@ -79,7 +79,7 @@ DEMAND_PATH = "demand.json"    # written by feed_server.py: which circles people
 MIN_REVISIT_S = 20.0           # never the same circle more than once per 20 s
 INFO_SAVE_EVERY_S = 60.0
 STATE_SAVE_EVERY_S = 30.0      # positions.json / public_positions.json (resume state, not read live)
-FEED_EVERY_S = 5.0             # how often feed.json (for feed_server.py) is rewritten
+FEED_EVERY_S = 5.0             # how often feed.npz (for feed_server.py) is rewritten
 FEED_LEADS = (0, 30, 60, 120, 180, 300, 450, 600, 750, 900, 1200, 1500, 1800)   # forecast path points (s after 'generated')
 RADIUS_NM = 250
 MAX_STALE_S = 15 * 60
@@ -186,6 +186,23 @@ def path_distance(gs, accel, h):
     return (gs * h + accel * tau * (h - tau * (1 - math.exp(-h / tau)))) / 3600.0
 
 
+def path_distance_v(gs, accel, h):
+    """path_distance for arrays."""
+    tau = ACCEL_DECAY_S
+    return (gs * h + accel * tau * (h - tau * (1 - np.exp(-h / tau)))) / 3600.0
+
+
+def altitude_v(alt, vr, sel, gnd, horizon):
+    """Closed-form altitude after 'horizon' seconds (arrays; broadcasts, so one row per aircraft with
+    one column per time works too)."""
+    vr = np.where(gnd | (np.abs(vr) > MAX_VR_FPM), 0, vr)
+    top = np.maximum(alt, MAX_ALT_FT)
+    new_alt = alt + vr * horizon / 60.0
+    has_sel = ~np.isnan(sel)
+    cap = has_sel & (((vr > 0) & (alt <= sel) & (new_alt > sel)) | ((vr < 0) & (alt >= sel) & (new_alt < sel)))
+    return np.clip(np.where(cap, sel, new_alt), 0, top)
+
+
 def predict_many(tracks: list[Track], t_target: np.ndarray):
     """Predict lat, lon, alt for each track at its own target time (vectorised)."""
     n = len(tracks)
@@ -239,12 +256,7 @@ def altitude_many(tracks: list[Track], t_target: np.ndarray):
     alt = np.array([t.alt for t in tracks], float); vr = np.array([t.vr for t in tracks], float)
     sel = np.array([t.sel_alt for t in tracks], float); gnd = np.array([t.on_ground for t in tracks])
     horizon = np.clip(np.asarray(t_target, float) - np.array([t.t for t in tracks]), 0, MAX_STALE_S + PATH_MAX_S)
-    vr = np.where(gnd | (np.abs(vr) > MAX_VR_FPM), 0, vr)
-    top = np.maximum(alt, MAX_ALT_FT)
-    new_alt = alt + vr * horizon / 60.0
-    has_sel = ~np.isnan(sel)
-    cap = has_sel & (((vr > 0) & (alt <= sel) & (new_alt > sel)) | ((vr < 0) & (alt >= sel) & (new_alt < sel)))
-    return np.clip(np.where(cap, sel, new_alt), 0, top)
+    return altitude_v(alt, vr, sel, gnd, horizon)
 
 
 # ----------------------------------------------------------------------------- error model
@@ -461,14 +473,21 @@ class Runways:
         self.apt = np.array([r[0] for r in rows])
         self.lat, self.lon, self.elev, self.brg, self.len = (np.array([r[k] for r in rows], float) for k in range(1, 6))
         self.max_elev = float(self.elev.max()) if len(self.elev) else 0.0
+        self.index()
         if rows:
             logging.info("runways: %d runway ends", len(rows))
         else:
             logging.warning("no runway data (APT_RWY_END.csv) in %r: landings can't be forecast", folder)
 
+    def index(self):
+        """Sort the runway ends by latitude, so nearby() finds its latitude band by binary search."""
+        o = np.argsort(self.lat, kind="stable")
+        self.apt, self.lat, self.lon, self.elev, self.brg, self.len = (x[o] for x in (self.apt, self.lat, self.lon, self.elev, self.brg, self.len))
+
     def nearby(self, lat, lon, nm):
         """(indices, north nm, east nm) of runway ends within nm, measured from the aircraft."""
-        i = np.nonzero(np.abs(self.lat - lat) < nm / 60.0)[0]
+        w = nm / 60.0
+        i = np.arange(np.searchsorted(self.lat, lat - w, side="right"), np.searchsorted(self.lat, lat + w, side="left"))
         n = (self.lat[i] - lat) * 60.0
         e = (self.lon[i] - lon) * 60.0 * math.cos(math.radians(lat))
         k = np.hypot(n, e) < nm
@@ -536,6 +555,19 @@ N_NUMBER = re.compile(r"N[1-9][0-9]{0,4}[A-Z]{0,2}")
 AIRLINE_CALL = re.compile(r"[A-Z]{3}[0-9][0-9A-Z]{0,4}")
 
 
+try:                                     # optional: a faster JSON encoder for the feed header
+    import orjson
+    def _plain(o):
+        if isinstance(o, np.generic):
+            return o.item()
+        raise TypeError(type(o).__name__)
+    def dumps(obj) -> bytes:
+        return orjson.dumps(obj, default=_plain, option=orjson.OPT_SERIALIZE_NUMPY)
+except ImportError:
+    def dumps(obj) -> bytes:
+        return json.dumps(obj, separators=(",", ":")).encode()
+
+
 def sane_vr(vr, limit=MAX_VR_FPM):
     """Vertical rates no aircraft holds are data glitches: treat as level."""
     return float(vr) if abs(vr) <= limit else 0.0
@@ -552,6 +584,7 @@ class AircraftInfo:
                "nav_heading", "nav_modes", "mach", "ias", "tas", "oat", "tat", "wd", "ws", "roll",
                "mag_heading", "true_heading", "alt_baro", "alt_geom", "gs", "track", "baro_rate", "geom_rate",
                "lat", "lon", "rssi", "messages", "mlat", "tisb")
+    _DYN = frozenset(DYNAMIC)
     HISTORY = ("flight", "squawk")   # keep the last few distinct values with first-seen times
     HISTORY_LEN = 10
     FLAG_BITS = {1: "military", 2: "interesting", 4: "pia", 8: "ladd"}
@@ -575,9 +608,9 @@ class AircraftInfo:
             v = a.get(k)
             if v not in (None, "", []):
                 rec[k] = v.strip() if isinstance(v, str) else v
-        for k in self.DYNAMIC:
-            if k in a:
-                v = a[k]
+        dyn = self._DYN
+        for k, v in a.items():                          # only the fields the message has (fewer than DYNAMIC)
+            if k in dyn:
                 rec[k] = v.strip() if isinstance(v, str) else v
         for k in self.HISTORY:
             v = a.get(k)
@@ -600,8 +633,8 @@ class AircraftInfo:
 
     def save(self, path):
         tmp = path + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump({"generated": time.time(), "count": len(self.db), "aircraft": self.db}, f, separators=(",", ":"))
+        with open(tmp, "wb") as f:
+            f.write(json.dumps({"generated": time.time(), "count": len(self.db), "aircraft": self.db}, separators=(",", ":")).encode())
         os.replace(tmp, path)
 
 
@@ -847,24 +880,44 @@ class Forecaster:
             return predict_many(trs, t_target)
         # Dead reckoning (stepped, the expensive part) only for aircraft that use it. Aircraft on their
         # route take their position from the route and only the altitude, which has a closed form.
-        on_route = [tr.route is not None and (force == "route" or self.use_route(tr)) for tr in trs]
-        dr = [i for i, r in enumerate(on_route) if not r]
-        rt = [i for i, r in enumerate(on_route) if r]
         n = len(trs)
+        if force == "route":
+            on_route = np.fromiter((tr.route is not None for tr in trs), bool, n)
+        else:
+            ok = {c: self.err.route_better(c) for c in ("enroute", "terminal")}
+            on_route = np.fromiter((tr.route is not None and ok["terminal" if tr.phase == "terminal" else "enroute"]
+                                    for tr in trs), bool, n)
+        dr, rt = np.nonzero(~on_route)[0], np.nonzero(on_route)[0]
         lat, lon, alt = np.zeros(n), np.zeros(n), np.zeros(n)
-        if dr:
+        if len(dr):
             lat[dr], lon[dr], alt[dr] = predict_many([trs[i] for i in dr], t_target[dr])
-        if rt:
-            alt[rt] = altitude_many([trs[i] for i in rt], t_target[rt])
-        for i in rt:
-            tr = trs[i]
-            h = float(np.clip(t_target[i] - tr.t, 0, MAX_STALE_S + PATH_MAX_S))
-            lat[i], lon[i] = swim_mod.along_path(tr.route, path_distance(tr.gs, tr.accel, h))
-        for i, tr in enumerate(trs):
-            if tr.land is not None:                        # down the glide path, then stop on the runway
-                f = min(1.0, max(0.0, (t_target[i] - tr.t) / max(tr.end - tr.t, 1e-3)))
-                lat[i], lon[i], alt[i] = (a + (b - a) * f for a, b in zip((tr.lat, tr.lon, tr.alt), tr.land))
+        if len(rt):
+            sub = [trs[i] for i in rt]
+            alt[rt] = altitude_many(sub, t_target[rt])
+            h = np.clip(t_target[rt] - np.array([tr.t for tr in sub]), 0, MAX_STALE_S + PATH_MAX_S)
+            dist = path_distance_v(np.array([tr.gs for tr in sub]), np.array([tr.accel for tr in sub]), h)
+            lat[rt], lon[rt] = swim_mod.along_many([tr.route for tr in sub], dist)
+        self._glide(trs, t_target, lat, lon, alt)
         return lat, lon, alt
+
+    @staticmethod
+    def _glide(trs, t_target, lat, lon, alt):
+        """Aircraft lined up with a runway: down the glide path, then stopped on the runway.
+        t_target and the outputs are one row per aircraft (one column per time, or a single time)."""
+        idx = [i for i, tr in enumerate(trs) if tr.land is not None]
+        if not idx:
+            return
+        sub = [trs[i] for i in idx]
+        t0 = np.array([tr.t for tr in sub]); end = np.array([tr.end for tr in sub])
+        if lat.ndim == 2:
+            t0, end = t0[:, None], end[:, None]
+        f = np.clip((t_target[idx] - t0) / np.maximum(end - t0, 1e-3), 0.0, 1.0)
+        land = np.array([tr.land for tr in sub], float)
+        for out, now_v, k in ((lat, [tr.lat for tr in sub], 0), (lon, [tr.lon for tr in sub], 1), (alt, [tr.alt for tr in sub], 2)):
+            a = np.array(now_v, float); b = land[:, k]
+            if lat.ndim == 2:
+                a, b = a[:, None], b[:, None]
+            out[idx] = a + (b - a) * f
 
     def has_faa_path(self, tr: Track) -> bool:
         """True when the aircraft is following an FAA (SWIM) flight-plan route: the only case in which a
@@ -883,6 +936,27 @@ class Forecaster:
             sub = [trs[i] for i in faa]
             plat, plon, palt = self.predict(sub, np.asarray(t_target, float)[faa], force="route")
             lat[faa], lon[faa], alt[faa] = plat, plon, palt
+        return lat, lon, alt
+
+    def report_leads(self, trs, now, leads):
+        """report_predict for every aircraft at each time now + leads: arrays of shape (aircraft, leads).
+        Each aircraft's data is gathered once, not once per lead."""
+        n, L = len(trs), len(leads)
+        lat = np.repeat(np.array([t.lat for t in trs], float)[:, None], L, 1)
+        lon = np.repeat(np.array([t.lon for t in trs], float)[:, None], L, 1)
+        alt = np.repeat(np.array([t.alt for t in trs], float)[:, None], L, 1)
+        idx = np.nonzero(np.fromiter((self.has_faa_path(tr) for tr in trs), bool, n))[0]
+        if len(idx):
+            sub = [trs[i] for i in idx]
+            T = now + np.asarray(leads, float)[None, :]
+            t0 = np.array([tr.t for tr in sub])[:, None]
+            h = np.clip(T - t0, 0, MAX_STALE_S + PATH_MAX_S)
+            g = lambda k: np.array([getattr(tr, k) for tr in sub], float)[:, None]
+            alt[idx] = altitude_v(alt[idx][:, :1], g("vr"), g("sel_alt"), np.array([tr.on_ground for tr in sub])[:, None], h)
+            lat[idx], lon[idx] = swim_mod.along_many([tr.route for tr in sub], path_distance_v(g("gs"), g("accel"), h))
+            sl, so, sa = lat[idx], lon[idx], alt[idx]
+            self._glide(sub, np.broadcast_to(T, (len(sub), L)), sl, so, sa)
+            lat[idx], lon[idx], alt[idx] = sl, so, sa
         return lat, lon, alt
 
     # -- scheduling
@@ -1067,8 +1141,8 @@ class Forecaster:
                 dtt = t_fix - old.t
                 if turn is None:
                     turn = float(wrap180(float(trk) - old.trk)) / dtt
-                accel = float(np.clip((float(gs) - old.gs) / dtt, -3, 3))
-            turn = float(np.clip(turn or 0.0, -6, 6))
+                accel = min(3.0, max(-3.0, (float(gs) - old.gs) / dtt))
+            turn = min(6.0, max(-6.0, float(turn or 0.0)))
             tr = Track(hx, t_fix, float(lat), float(lon), alt, float(gs), float(trk), turn, float(vr),
                        accel, float(sel) if sel is not None else float("nan"), on_ground, flight,
                        last_query_t=t_now)
@@ -1142,54 +1216,92 @@ class Forecaster:
             pub.append(q)
         return pub
 
-    def feed(self, now):
-        """Public traffic feed: LADD aircraft removed, each aircraft with a forecast path
-        sampled at FEED_LEADS so feed_server.py can answer for any time in the next 15 min
-        and draw paths up to 30 min ahead."""
+    def feed_data(self, now):
+        """Public traffic feed: LADD aircraft removed, each aircraft with a forecast path sampled at
+        FEED_LEADS so feed_server.py can answer for any time in the next 15 min and draw paths up to
+        30 min ahead. Returns (header with per-aircraft details, P[n, leads, 3] = lat/lon/alt, S[n, leads] = sigma NM)."""
         trs = []
         recs = []
+        ladd = self.swim.ladd if self.swim is not None else None
         for tr in self.tracks.values():
             if now - tr.t > MAX_STALE_S or now > tr.end + LANDED_GRACE_S:
                 continue
             if not self.has_faa_path(tr) and now - tr.t > OBSERVED_MAX_S:
                 continue                                   # no FAA data and no recent report: not shown
-            inf = self.identity(tr)
-            flags = AircraftInfo.flag_names(inf.get("dbFlags"))
-            rec = {"reg": inf.get("r"), "flight": tr.flight, "flags": flags, "known": inf["known"]}
-            if self.blocked(rec):
-                continue
-            trs.append(tr)
-            recs.append(inf)
-        L = len(FEED_LEADS)
-        out = []
-        if trs:
-            rep = [tr for tr in trs for _ in range(L)]
-            times = np.array([now + ld for _ in trs for ld in FEED_LEADS], float)
-            plat, plon, palt = self.report_predict(rep, times)
-            ages = np.array([now + ld - tr.t for tr in trs for ld in FEED_LEADS])
-            sig = np.sqrt(self.err.var(np.array([tr.phase for tr in rep]), ages))
-            sig *= np.maximum(ages / MAX_STALE_S, 1.0)      # errors are only measured up to 15 min: extend the trend
-            for i, (tr, inf) in enumerate(zip(trs, recs)):
-                k = slice(i * L, (i + 1) * L)
-                out.append({
+            # A track is replaced by a new object on every fix, so what's derived from it (identity, LADD
+            # check, the details sent) is worked out once per fix, not once per feed.
+            c = tr.__dict__.get("_feed")
+            if c is None or c[0] is not ladd:
+                inf = self.identity(tr)
+                flags = AircraftInfo.flag_names(inf.get("dbFlags"))
+                rec = {"reg": inf.get("r"), "flight": tr.flight, "flags": flags, "known": inf["known"]}
+                fc = self.has_faa_path(tr)
+                m = None if self.blocked(rec) else {
                     "hex": None if tr.hex.startswith("~") else tr.hex,
                     "flight": tr.flight or None, "r": inf.get("r"), "t": inf.get("t"), "desc": inf.get("desc"),
                     "ownOp": inf.get("ownOp"), "squawk": inf.get("squawk"), "category": inf.get("category"),
                     "emergency": inf.get("emergency"),
-                    "flags": [f for f in (AircraftInfo.flag_names(inf.get("dbFlags")) or []) if f != "ladd"] or None,
+                    "flags": [f for f in (flags or []) if f != "ladd"] or None,
                     "gs": round(tr.gs, 1), "track": round(tr.trk, 1), "vr": round(tr.vr), "ground": tr.on_ground,
-                    "phase": tr.phase, "route": self.has_faa_path(tr), "age": round(now - tr.t, 1),
+                    "phase": tr.phase, "route": fc, "age": 0.0,
                     # fc: forecast along FAA route data. False: "p" holds the last real position at every lead.
-                    "fc": self.has_faa_path(tr),
-                    "arrive": self._arrival_s(tr, now),
-                    "p": [[round(float(a), 5), round(float(b), 5), int(c)]
-                          for a, b, c in zip(plat[k], plon[k], palt[k])],
-                    "s": [round(float(x), 2) for x in sig[k]]})
-        return {"generated": now, "leads": list(FEED_LEADS), "max_stale": MAX_STALE_S, "path_max": PATH_MAX_S,
+                    "fc": fc, "arrive": None}
+                c = tr.__dict__["_feed"] = (ladd, m)
+            if c[1] is None:
+                continue
+            trs.append(tr)
+            recs.append(c[1])
+        L = len(FEED_LEADS)
+        n = len(trs)
+        P = np.zeros((n, L, 3)); S = np.zeros((n, L))
+        meta = []
+        if trs:
+            leads = np.asarray(FEED_LEADS, float)
+            plat, plon, palt = self.report_leads(trs, now, leads)
+            ages = now + leads[None, :] - np.array([tr.t for tr in trs])[:, None]
+            phases = np.repeat(np.array([tr.phase for tr in trs]), L)
+            sig = np.sqrt(self.err.var(phases, ages.ravel())).reshape(n, L)
+            sig *= np.maximum(ages / MAX_STALE_S, 1.0)      # errors are only measured up to 15 min: extend the trend
+            # the same precision as the JSON feed always had: 5 decimals of a degree (~1 m), whole feet, 0.01 NM
+            P[:, :, 0], P[:, :, 1], P[:, :, 2] = np.round(plat, 5), np.round(plon, 5), np.trunc(palt)
+            S[:] = np.round(sig, 2)
+            for tr, base in zip(trs, recs):
+                m = dict(base)
+                m["age"] = round(now - tr.t, 1)
+                m["arrive"] = self._arrival_s(tr, now)
+                meta.append(m)
+        head = {"generated": now, "leads": list(FEED_LEADS), "max_stale": MAX_STALE_S, "path_max": PATH_MAX_S,
                 "observed_max": OBSERVED_MAX_S,
                 "attribution": "Contains data from adsb.lol (ODbL). Forecast positions only where FAA route data exists; "
                                "otherwise last reported positions. Not for navigation.",
-                "aircraft": out}
+                "aircraft": meta}
+        return head, P, S
+
+    def feed(self, now):
+        """The feed as one JSON document (the format feed.json has always had)."""
+        head, P, S = self.feed_data(now)
+        Pl, Sl = P.tolist(), S.tolist()
+        for m, p, sg in zip(head["aircraft"], Pl, Sl):
+            m["p"] = [[a, b, int(c)] for a, b, c in p]
+            m["s"] = sg
+        return head
+
+    def write_feed(self, path, now):
+        """feed.npz: the paths as arrays plus a small JSON header, read by feed_server.py without
+        parsing millions of numbers. A .json path writes the old JSON feed instead."""
+        if not path.endswith(".npz"):
+            self._write(path, self.feed(now))
+            return
+        head, P, S = self.feed_data(now)
+        m = head["aircraft"]
+        col = lambda k, d=0: np.array([a.get(k) if a.get(k) is not None else d for a in m], float)
+        cols = {"age": col("age"), "gs": col("gs"), "track": col("track"), "vr": col("vr"),
+                "ground": np.array([bool(a["ground"]) for a in m], bool), "fc": np.array([bool(a["fc"]) for a in m], bool),
+                "arrive": col("arrive", np.inf)}
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            np.savez(f, P=P, S=S, head=np.frombuffer(dumps(head), np.uint8), **cols)
+        os.replace(tmp, path)
 
     def _arrival_s(self, tr, now):
         """Seconds after 'now' when the aircraft should have landed, or None.
@@ -1329,12 +1441,12 @@ class Forecaster:
 
     def _write(self, path, doc):
         tmp = path + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(doc, f, separators=(",", ":"))
+        with open(tmp, "wb") as f:
+            f.write(json.dumps(doc, separators=(",", ":")).encode())
         os.replace(tmp, path)
 
     def run(self, out_path="positions.json", lead_s=0.0, bootstrap=True, info_path="aircraft_info.json",
-            public_path="public_positions.json", feed_path="feed.json"):
+            public_path="public_positions.json", feed_path="feed.npz"):
         self.db = AircraftDB()
         self.db.housekeeping(self.clock())
         if bootstrap:
@@ -1355,7 +1467,7 @@ class Forecaster:
             if self.swim is not None:
                 self.swim.stop()
 
-    def _loop(self, out_path, lead_s, info_path, public_path, feed_path="feed.json"):
+    def _loop(self, out_path, lead_s, info_path, public_path, feed_path="feed.npz"):
         next_t = self.clock()
         last_info_save = last_log = self.clock()
         last_feed = last_state = 0.0
@@ -1370,7 +1482,7 @@ class Forecaster:
                                           "aircraft": self.public_snapshot(snap)})
                 last_state = now
             if feed_path and now - last_feed >= FEED_EVERY_S:
-                self._write(feed_path, self.feed(now)); last_feed = now
+                self.write_feed(feed_path, now); last_feed = now
             if now - last_info_save >= INFO_SAVE_EVERY_S:
                 self.info.save(info_path); last_info_save = now
             self.db.housekeeping(now)
@@ -1391,7 +1503,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default="positions.json", help="internal state + estimates (used to resume)")
     ap.add_argument("--public", default="public_positions.json", help="LADD-filtered output for public use")
-    ap.add_argument("--feed", default="feed.json", help="traffic feed read by feed_server.py")
+    ap.add_argument("--feed", default="feed.npz", help="traffic feed read by feed_server.py (.npz; a .json name writes the old JSON feed)")
     ap.add_argument("--info", default="aircraft_info.json", help="per-aircraft details file (keyed by hex)")
     ap.add_argument("--lead", type=float, default=0.0, help="report positions this many seconds ahead")
     ap.add_argument("--min-interval", type=float, default=MIN_INTERVAL_S,

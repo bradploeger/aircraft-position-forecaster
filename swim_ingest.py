@@ -299,13 +299,22 @@ class FlightPlan:
     gufi: str = ""                        # SFDPS flight id of the flight currently being tracked
     _pts: list | None = field(default=None, repr=False)
     _pts_key: str = field(default="", repr=False)
+    _geo: object = field(default=None, repr=False)
 
     def waypoints(self, nav: NavData):
         key = f"{self.route}|{self.dep}|{self.arr}"
         if self._pts is None or self._pts_key != key:
             self._pts = expand_route(self.route, nav, self.dep or None, self.arr or None)
             self._pts_key = key
+            self._geo = None
         return self._pts
+
+    def geometry(self, nav: NavData):
+        """The route's waypoints as arrays, with each leg's length and starting course: computed once per route."""
+        pts = self.waypoints(nav)
+        if self._geo is None:
+            self._geo = route_geometry(pts)
+        return self._geo
 
 
 class FlightPlanStore:
@@ -389,7 +398,7 @@ class FlightPlanStore:
             ident = {g: list(v) for g, v in self.ident.items()}
         tmp = path + ".tmp"
         with open(tmp, "w") as f:
-            json.dump({"saved": time.time(), "version": PLANS_VERSION, "ident": ident, "plans": data}, f, separators=(",", ":"))
+            f.write(json.dumps({"saved": time.time(), "version": PLANS_VERSION, "ident": ident, "plans": data}, separators=(",", ":")))
         os.replace(tmp, path)
 
     def load(self, path):
@@ -652,44 +661,99 @@ class LaddList:
 # ============================================================================ route prediction
 @dataclass
 class RoutePath:
-    lats: list
-    lons: list
+    lats: np.ndarray
+    lons: np.ndarray
     cum: np.ndarray            # cumulative distance (NM) from the aircraft position
     mode: str                  # "on_route" or "direct"
 
 
-def build_path(lat, lon, trk, wpts):
-    """Decide whether an aircraft is following its route; return the path ahead or None."""
+# Vectorised great-circle helpers: the same formulas as gc_dist, gc_brg, cross_along and gc_interp above.
+def gc_dist_v(lat1, lon1, lat2, lon2):
+    p1, p2 = np.radians(lat1), np.radians(lat2)
+    dl = np.radians(np.subtract(lon2, lon1))
+    a = np.sin((p2 - p1) / 2) ** 2 + np.cos(p1) * np.cos(p2) * np.sin(dl / 2) ** 2
+    return 2 * EARTH_NM * np.arcsin(np.minimum(1.0, np.sqrt(a)))
+
+
+def gc_brg_v(lat1, lon1, lat2, lon2):
+    p1, p2 = np.radians(lat1), np.radians(lat2)
+    dl = np.radians(np.subtract(lon2, lon1))
+    y = np.sin(dl) * np.cos(p2)
+    x = np.cos(p1) * np.sin(p2) - np.sin(p1) * np.cos(p2) * np.cos(dl)
+    return np.degrees(np.arctan2(y, x)) % 360
+
+
+def gc_interp_v(lat1, lon1, lat2, lon2, f):
+    p1, l1, p2, l2 = np.radians(lat1), np.radians(lon1), np.radians(lat2), np.radians(lon2)
+    d = 2 * np.arcsin(np.sqrt(np.sin((p2 - p1) / 2) ** 2 + np.cos(p1) * np.cos(p2) * np.sin((l2 - l1) / 2) ** 2))
+    same = d < 1e-9
+    sd = np.where(same, 1.0, np.sin(d))
+    a, b = np.sin((1 - f) * d) / sd, np.sin(f * d) / sd
+    x = a * np.cos(p1) * np.cos(l1) + b * np.cos(p2) * np.cos(l2)
+    y = a * np.cos(p1) * np.sin(l1) + b * np.cos(p2) * np.sin(l2)
+    z = a * np.sin(p1) + b * np.sin(p2)
+    la, lo = np.degrees(np.arctan2(z, np.hypot(x, y))), np.degrees(np.arctan2(y, x))
+    return np.where(same, lat1, la), np.where(same, lon1, lo)
+
+
+class RouteGeometry:
+    """A route's waypoints as arrays, with each leg's length and starting course (radians)."""
+    __slots__ = ("lat", "lon", "leg", "t12")
+
+    def __init__(self, pts):
+        self.lat = np.array([p[0] for p in pts], float)
+        self.lon = np.array([p[1] for p in pts], float)
+        if len(pts) >= 2:
+            self.leg = gc_dist_v(self.lat[:-1], self.lon[:-1], self.lat[1:], self.lon[1:])
+            self.t12 = np.radians(gc_brg_v(self.lat[:-1], self.lon[:-1], self.lat[1:], self.lon[1:]))
+        else:
+            self.leg = self.t12 = np.zeros(0)
+
+
+def route_geometry(pts):
+    return RouteGeometry(pts)
+
+
+def build_path(lat, lon, trk, wpts, geo: RouteGeometry | None = None):
+    """Decide whether an aircraft is following its route; return the path ahead or None.
+    All legs are tested at once; only legs that pass the distance tests get the (rare) course check."""
     if len(wpts) < 2:
         return None
+    g = geo if geo is not None else RouteGeometry(wpts)
+    a_lat, a_lon, b_lat, b_lon = g.lat[:-1], g.lon[:-1], g.lat[1:], g.lon[1:]
+    # cross-track and along-track distance of the aircraft from every leg (cross_along, vectorised)
+    d13 = gc_dist_v(a_lat, a_lon, lat, lon) / EARTH_NM
+    dt = np.radians(gc_brg_v(a_lat, a_lon, lat, lon)) - g.t12
+    xt = np.arcsin(np.clip(np.sin(d13) * np.sin(dt), -1, 1))
+    at = np.arccos(np.clip(np.cos(d13) / np.maximum(np.cos(xt), 1e-12), -1, 1))
+    at = np.where(np.cos(dt) < 0, -at, at) * EARTH_NM
+    xt = xt * EARTH_NM
+    leg = g.leg
+    ok = (leg >= 0.5) & (at >= -5) & (at <= leg + 2) & (np.abs(xt) < XTD_MAX_NM)
     best = None
-    for i in range(len(wpts) - 1):
+    for i in np.nonzero(ok)[0]:                            # in leg order, as before
+        i = int(i)
+        f = min(max(at[i] / leg[i], 0), 1)
         a, b = wpts[i], wpts[i + 1]
-        leg = gc_dist(a[0], a[1], b[0], b[1])
-        if leg < 0.5:
-            continue
-        xt, at = cross_along(lat, lon, a[0], a[1], b[0], b[1])
-        if -5 <= at <= leg + 2 and abs(xt) < XTD_MAX_NM:
-            # leg course near the aircraft
-            f = min(max(at / leg, 0), 1)
-            plat, plon = gc_interp(a[0], a[1], b[0], b[1], f)
-            course = gc_brg(plat, plon, b[0], b[1]) if f < 0.999 else gc_brg(a[0], a[1], b[0], b[1])
-            if angdiff(course, trk) < TRACK_DIFF_MAX and (best is None or abs(xt) < best[0]):
-                best = (abs(xt), i + 1)
+        plat, plon = gc_interp(a[0], a[1], b[0], b[1], f)
+        course = gc_brg(plat, plon, b[0], b[1]) if f < 0.999 else gc_brg(a[0], a[1], b[0], b[1])
+        if angdiff(course, trk) < TRACK_DIFF_MAX and (best is None or abs(xt[i]) < best[0]):
+            best = (abs(xt[i]), i + 1)
     mode = "on_route"
     if best is None:
         # cleared direct to a later fix?
-        cand = [(gc_dist(lat, lon, w[0], w[1]), j) for j, w in enumerate(wpts)
-                if gc_dist(lat, lon, w[0], w[1]) > 5 and angdiff(gc_brg(lat, lon, w[0], w[1]), trk) < DIRECT_DIFF_MAX]
-        if not cand:
+        d = gc_dist_v(lat, lon, g.lat, g.lon)
+        brg = gc_brg_v(lat, lon, g.lat, g.lon)
+        m = (d > 5) & (np.abs((brg - trk + 180) % 360 - 180) < DIRECT_DIFF_MAX)
+        if not m.any():
             return None
-        best = (0, min(cand)[1])
+        best = (0, int(np.argmin(np.where(m, d, np.inf))))
         mode = "direct"
     nxt = best[1]
-    lats, lons = [lat] + [w[0] for w in wpts[nxt:]], [lon] + [w[1] for w in wpts[nxt:]]
-    cum = np.zeros(len(lats))
-    for k in range(1, len(lats)):
-        cum[k] = cum[k - 1] + gc_dist(lats[k - 1], lons[k - 1], lats[k], lons[k])
+    lats = np.concatenate(([lat], g.lat[nxt:])); lons = np.concatenate(([lon], g.lon[nxt:]))
+    # distance to the next waypoint, then the route's own (cached) leg lengths
+    d0 = d13[nxt] * EARTH_NM if nxt < len(d13) else float(gc_dist_v(lat, lon, g.lat[nxt], g.lon[nxt]))
+    cum = np.concatenate(([0.0], np.cumsum(np.concatenate(([d0], g.leg[nxt:])))))
     return RoutePath(lats, lons, cum, mode)
 
 
@@ -701,6 +765,38 @@ def along_path(path: RoutePath, dist_nm):
     seg = path.cum[k + 1] - path.cum[k]
     f = 0.0 if seg <= 0 else (dist_nm - path.cum[k]) / seg
     return gc_interp(path.lats[k], path.lons[k], path.lats[k + 1], path.lons[k + 1], f)
+
+
+def along_many(paths, dist):
+    """along_path for many (path, distance) pairs at once: paths[i] with dist[i] (or dist[i, :] for several
+    distances per path). Returns lat, lon arrays shaped like dist."""
+    dist = np.asarray(dist, float)
+    n = len(paths)
+    if n == 0:
+        return np.zeros(dist.shape), np.zeros(dist.shape)
+    sizes = np.fromiter((len(p.cum) for p in paths), int, n)
+    start = np.concatenate(([0], np.cumsum(sizes)[:-1]))
+    end = start + sizes - 1                                # index of each path's last point
+    cum = np.concatenate([p.cum for p in paths])
+    lats = np.concatenate([p.lats for p in paths]); lons = np.concatenate([p.lons for p in paths])
+    total = cum[end]
+    # one sorted array for every path: each path's distances shifted past the previous path's end
+    base = np.concatenate(([0.0], np.cumsum(total + 1.0)[:-1]))
+    G = cum + np.repeat(base, sizes)
+    shape = dist.shape
+    d = dist.reshape(n, -1)
+    m = d.shape[1]
+    st, en, tot, bs = (np.repeat(v, m) for v in (start, end, total, base))
+    d = d.ravel()
+    k = np.searchsorted(G, d + bs, side="right") - 1
+    k = np.clip(k, st, np.maximum(en - 1, st))
+    seg = cum[np.minimum(k + 1, en)] - cum[k]
+    f = np.where(seg > 0, (d - cum[k]) / np.where(seg > 0, seg, 1.0), 0.0)
+    la, lo = gc_interp_v(lats[k], lons[k], lats[np.minimum(k + 1, en)], lons[np.minimum(k + 1, en)], f)
+    # past the end (or a negative distance, as along_path's index wraps to the end): the last point
+    last = (d >= tot) | (d < 0)
+    la = np.where(last, lats[en], la); lo = np.where(last, lons[en], lo)
+    return la.reshape(shape), lo.reshape(shape)
 
 
 # ============================================================================ TLS trust store
@@ -897,13 +993,12 @@ class SwimFusion:
         fp = self.plan_for(hx, callsign)
         if fp is None:
             return None
-        wpts = fp.waypoints(self.nav)
-        return build_path(lat, lon, trk, wpts)
+        return build_path(lat, lon, trk, fp.waypoints(self.nav), fp.geometry(self.nav))
 
     def path_for_plan(self, fp, lat, lon, trk, on_ground):
         if fp is None or on_ground or not self.nav.points:
             return None
-        return build_path(lat, lon, trk, fp.waypoints(self.nav))
+        return build_path(lat, lon, trk, fp.waypoints(self.nav), fp.geometry(self.nav))
 
     def status(self):
         c = self.store.counts

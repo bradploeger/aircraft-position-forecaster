@@ -24,3 +24,5 @@ __pycache__/
 venv/
 .idea/
 *.zip
+feed.npz
+*.tmp

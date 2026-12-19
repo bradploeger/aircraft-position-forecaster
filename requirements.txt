@@ -1,4 +1,6 @@
 numpy
+# Optional, faster JSON for the state files (falls back to the standard library):
+orjson
 # Only needed for FAA SWIM:
 solace-pubsubplus
 certifi

@@ -6,10 +6,10 @@ through `https://ads-b.arkturis.com`.
 
 | File | What it does |
 |---|---|
-| `adsb_forecaster.py` | Polls adsb.lol 250 NM circles (self-tuning rate), tracks every aircraft, forecasts paths from FAA route data, detects landings, filters LADD aircraft, writes `feed.json` every 5 s |
+| `adsb_forecaster.py` | Polls adsb.lol 250 NM circles (self-tuning rate), tracks every aircraft, forecasts paths from FAA route data, detects landings, filters LADD aircraft, writes `feed.npz` (numpy arrays) every 5 s |
 | `swim_ingest.py` | FAA SWIM (SCDS) ingest: SFDPS and TFMS flight plans, routes, assigned altitudes and radar positions; NASR fix/airway lookup; IndustryLADD list |
 | `circles.py` | The 21 query circles, the 19 hub terminal areas, and the demand file shared by the other two |
-| `feed_server.py` | HTTP API over `feed.json`, in the adsb.lol v2 format (`/v2/point/...`, `/v2/box/...`, `/v2/all`, `/v2/hex/...`, `/health`; `?path=1`, `?lead=`) |
+| `feed_server.py` | HTTP API over `feed.npz`, in the adsb.lol v2 format (`/v2/point/...`, `/v2/box/...`, `/v2/all`, `/v2/hex/...`, `/health`; `?path=1`, `?lead=`) |
 | `deploy/` | systemd units and the nginx location block |
 
 ## Setup
@@ -27,7 +27,7 @@ Data the repo doesn't include (it's large or updated monthly):
 - **`industry_ladd.txt`**: the FAA IndustryLADD list. Update within five business days of each monthly release.
 - **`aircraft_db.sqlite`** is downloaded automatically (tar1090-db) and refreshed weekly.
 
-Run with `python3 adsb_forecaster.py` and `python3 feed_server.py --feed feed.json --port 8090`
+Run with `python3 adsb_forecaster.py` and `python3 feed_server.py --feed feed.npz --port 8090`
 (each has `--help`). With an adsb.lol key, put `ADSBLOL_API_KEY=...` and `ADSBLOL_DAILY_BUDGET=1000` (the key's quota) in
 `/etc/adsb-forecaster.env` (mode 600); the systemd unit reads it. Never commit the key.
 

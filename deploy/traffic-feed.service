@@ -1,11 +1,11 @@
 [Unit]
-Description=Traffic feed HTTP server (reads feed.json)
+Description=Traffic feed HTTP server (reads feed.npz)
 After=network-online.target adsb-forecaster.service
 
 [Service]
 User=adsb
 WorkingDirectory=/opt/adsb-forecaster
-ExecStart=/opt/adsb-forecaster/venv/bin/python feed_server.py --feed feed.json --port 8090
+ExecStart=/opt/adsb-forecaster/venv/bin/python feed_server.py --feed feed.npz --port 8090
 Restart=always
 RestartSec=5
 # SKYTAG_AUTH_SECRETS (SkyTag request signing secret); kept out of git, chmod 600

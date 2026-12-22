@@ -35,7 +35,7 @@ Requires: Python 3.9+, numpy, solace-pubsubplus (pip install solace-pubsubplus)
 from __future__ import annotations
 import os, re, csv, json, math, time, glob, logging, threading, argparse
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 import numpy as np
 
 # ============================================================================ credentials
@@ -84,6 +84,7 @@ def load_config(path="swim_config.json"):
 EARTH_NM = 3440.065
 PLAN_MAX_AGE_S = 24 * 3600         # forget plans not updated for a day
 PLANS_VERSION = 2                  # format of swim_plans.json
+WAYPOINTS_IDLE_S = 600             # drop a plan's expanded route when unused this long (rebuilt if needed again)
 PLANS_SAVE_EVERY_S = 600          # flight plans saved for restarts (SWIM resends what a restart misses)
 POS_MAX_AGE_S = 90                 # SWIM positions older than this are not used for gap filling
 XTD_MAX_NM = 8.0                   # max cross-track distance to count as "on route"
@@ -300,8 +301,10 @@ class FlightPlan:
     _pts: list | None = field(default=None, repr=False)
     _pts_key: str = field(default="", repr=False)
     _geo: object = field(default=None, repr=False)
+    _pts_used: float = field(default=0.0, repr=False)
 
     def waypoints(self, nav: NavData):
+        self._pts_used = time.time()
         key = f"{self.route}|{self.dep}|{self.arr}"
         if self._pts is None or self._pts_key != key:
             self._pts = expand_route(self.route, nav, self.dep or None, self.arr or None)
@@ -315,6 +318,12 @@ class FlightPlan:
         if self._geo is None:
             self._geo = route_geometry(pts)
         return self._geo
+
+    def drop_waypoints(self):
+        self._pts, self._pts_key, self._geo = None, "", None
+
+
+SAVED_FIELDS = tuple(k for k in FlightPlan.__dataclass_fields__ if not k.startswith("_"))
 
 
 class FlightPlanStore:
@@ -391,14 +400,27 @@ class FlightPlanStore:
             for g in [g for g, v in self.ident.items() if now - v[2] > PLAN_MAX_AGE_S]:
                 del self.ident[g]
 
-    def save(self, path):
+    def drop_idle_waypoints(self, now):
+        """Free the expanded routes of flights that are no longer being followed."""
         with self.lock:
-            data = [{k: v for k, v in asdict(fp).items() if not k.startswith("_")}
-                    for fp in self.by_call.values() if not fp.closed]
-            ident = {g: list(v) for g, v in self.ident.items()}
+            for fp in self.by_call.values():
+                if fp._pts is not None and now - fp._pts_used > WAYPOINTS_IDLE_S:
+                    fp.drop_waypoints()
+
+    def save(self, path):
+        """Written a few hundred plans at a time, so saving needs little extra memory and never holds the lock for long."""
+        dumps = lambda x: json.dumps(x, separators=(",", ":"))
         tmp = path + ".tmp"
+        with self.lock:
+            ident = dumps(self.ident)
+            plans = [fp for fp in self.by_call.values() if not fp.closed]
         with open(tmp, "w") as f:
-            f.write(json.dumps({"saved": time.time(), "version": PLANS_VERSION, "ident": ident, "plans": data}, separators=(",", ":")))
+            f.write(f'{{"saved":{time.time()},"version":{PLANS_VERSION},"ident":{ident},"plans":[')
+            for a in range(0, len(plans), 500):
+                with self.lock:
+                    part = dumps([{k: getattr(fp, k) for k in SAVED_FIELDS} for fp in plans[a:a + 500]])
+                f.write(("," if a else "") + part[1:-1])
+            f.write("]}")
         os.replace(tmp, path)
 
     def load(self, path):
@@ -1000,7 +1022,7 @@ class SwimFusion:
         self.store.load(self.cfg["plans_file"])
         self.ladd = LaddList(self.cfg["ladd_file"])
         self.client = SwimClient(self.cfg, self.store)
-        self._last_save = time.time()
+        self._last_save = self._last_tidy = time.time()
 
     def start(self):
         return self.client.start()
@@ -1016,6 +1038,9 @@ class SwimFusion:
             logging.warning("could not save flight plans: %s", e)
 
     def housekeeping(self, now):
+        if now - self._last_tidy > 60:
+            self.store.drop_idle_waypoints(now)
+            self._last_tidy = now
         if now - self._last_save > PLANS_SAVE_EVERY_S:
             self.store.prune(now)
             self.save()

@@ -33,7 +33,7 @@ Files
                          (reloaded at startup to resume tracking; written every STATE_SAVE_EVERY_S)
   public_positions.json  LADD aircraft removed, no internal state (written every STATE_SAVE_EVERY_S;
                          live traffic is served from feed.npz by feed_server.py)
-  aircraft_info.json     per-aircraft details keyed by ICAO hex
+  aircraft_info.json     per-aircraft details keyed by ICAO hex (identity only once unseen for an hour)
   aircraft_db.sqlite     type / registration / LADD flag per airframe (downloaded, refreshed weekly)
   swim_plans.json        flight plan cache (written by swim_ingest.py)
   demand.json            read only: which circles are being viewed (written by feed_server.py)
@@ -78,11 +78,15 @@ FALLBACK_BUDGET = int(os.environ.get("ADSBLOL_FALLBACK_BUDGET") or 1000)   # the
 KEYLESS_BUDGET = 500
 KEY_RETRY_S = 3600.0           # a rejected key is tried again after this long
 LEARN_SHARE = 4                # score about 1 in this many past forecasts against the new positions
+LEARN_BATCH = 2000             # forecasts are scored together once this many are waiting,
+LEARN_WAIT_S = 60.0            # ... or this long after the first of them
 LEARN_MIN = 50                 # ... but all of them when a batch has no more than this many
 BUDGET_BURST = 20              # queries that can go out back to back when someone starts looking
 DEMAND_PATH = "demand.json"    # written by feed_server.py: which circles people are viewing
 MIN_REVISIT_S = 20.0           # never the same circle more than once per 20 s
 INFO_SAVE_EVERY_S = 60.0
+INFO_LIVE_S = 3600.0           # aircraft unseen this long keep their identity details but not their last live readings
+INFO_MAX_AGE_S = 30 * 86400.0  # ... and unseen this long are forgotten
 STATE_SAVE_EVERY_S = 30.0      # positions.json / public_positions.json (resume state, not read live)
 FEED_EVERY_S = 5.0             # how often feed.npz (for feed_server.py) is rewritten
 FEED_LEADS = (0, 30, 60, 120, 180, 300, 450, 600, 750, 900, 1200, 1500, 1800)   # forecast path points (s after 'generated')
@@ -590,6 +594,7 @@ class AircraftInfo:
                "mag_heading", "true_heading", "alt_baro", "alt_geom", "gs", "track", "baro_rate", "geom_rate",
                "lat", "lon", "rssi", "messages", "mlat", "tisb")
     _DYN = frozenset(DYNAMIC)
+    _LIVE = _DYN - {"flight"}        # dropped by trim(); the callsign is needed after a restart (see run())
     HISTORY = ("flight", "squawk")   # keep the last few distinct values with first-seen times
     HISTORY_LEN = 10
     FLAG_BITS = {1: "military", 2: "interesting", 4: "pia", 8: "ladd"}
@@ -626,6 +631,16 @@ class AircraftInfo:
                     h.append([v, t])
                     del h[:-self.HISTORY_LEN]
 
+    def trim(self, now):
+        """Keep only identity details for aircraft not seen lately, and forget those not seen for a month.
+        LADD aircraft are never forgotten: the flag is what keeps them out of the public feed."""
+        for hx, rec in list(self.db.items()):
+            age = now - rec.get("last_seen", 0)
+            if age > INFO_MAX_AGE_S and not int(rec.get("dbFlags") or 0) & 8:
+                del self.db[hx]
+            elif age > INFO_LIVE_S and not self._LIVE.isdisjoint(rec):
+                self.db[hx] = {k: v for k, v in rec.items() if k not in self._LIVE}    # a new, smaller dict
+
     def load(self, path):
         try:
             with open(path) as f:
@@ -638,8 +653,13 @@ class AircraftInfo:
 
     def save(self, path):
         tmp = path + ".tmp"
-        with open(tmp, "wb") as f:
-            f.write(json.dumps({"generated": time.time(), "count": len(self.db), "aircraft": self.db}, separators=(",", ":")).encode())
+        recs = list(self.db.items())
+        with open(tmp, "wb") as f:                      # in parts: the whole file as one string is tens of MB
+            f.write(b'{"generated":%s,"count":%d,"aircraft":{' % (repr(time.time()).encode(), len(recs)))
+            for a in range(0, len(recs), 500):
+                part = json.dumps(dict(recs[a:a + 500]), separators=(",", ":")).encode()
+                f.write((b"," if a else b"") + part[1:-1])
+            f.write(b"}}")
         os.replace(tmp, path)
 
 
@@ -837,6 +857,7 @@ class Forecaster:
     def __init__(self, fetch=None, clock=time.time, swim=None, min_interval=MIN_INTERVAL_S):
         self.tracks: dict[str, Track] = {}
         self.err = ErrorModel()
+        self.to_learn, self.learn_since = [], 0.0      # (past state, new fix) pairs waiting to be scored
         self.clock = clock
         self.fetch = fetch or self._fetch_http
         # the query circles (see circles.py); hub terminal areas each sit wholly inside one of them
@@ -1141,8 +1162,13 @@ class Forecaster:
         tr.hist = hist
 
     def _learn(self, samples):
-        if not samples:
+        """Score past forecasts against new positions, in large batches: many small ones cost far more."""
+        if samples and not self.to_learn:
+            self.learn_since = self.clock()
+        self.to_learn += samples
+        if not self.to_learn or (len(self.to_learn) < LEARN_BATCH and self.clock() - self.learn_since < LEARN_WAIT_S):
             return
+        samples, self.to_learn = self.to_learn, []
         if len(samples) > LEARN_MIN:                       # an unbiased share is enough, and much cheaper
             samples = samples[random.randrange(LEARN_SHARE)::LEARN_SHARE]
         olds = [o for o, _ in samples]
@@ -1525,6 +1551,7 @@ class Forecaster:
         self.db.housekeeping(self.clock())
         if bootstrap:
             self.info.load(info_path)
+            self.info.trim(self.clock())
             for hx, rec in self.info.db.items():           # who flew which callsign in the last few hours
                 cs, seen = rec.get("flight"), rec.get("last_seen", 0)
                 if cs and self.clock() - seen <= CALL_HEX_MAX_AGE_S and seen > self.call_hex.get(cs, (None, 0))[1]:
@@ -1558,6 +1585,7 @@ class Forecaster:
             if feed_path and now - last_feed >= FEED_EVERY_S:
                 self.write_feed(feed_path, now); last_feed = now
             if now - last_info_save >= INFO_SAVE_EVERY_S:
+                self.info.trim(now)
                 self.info.save(info_path); last_info_save = now
             self.db.housekeeping(now)
             if self.swim is not None:

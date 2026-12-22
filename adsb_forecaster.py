@@ -41,7 +41,8 @@ Files
 Requires: Python 3.9+, numpy; for SWIM also solace-pubsubplus.
 Run:  python3 adsb_forecaster.py          (python3 adsb_forecaster.py --help for options)
 adsb.lol: ODbL data, load-based rate limits; set ADSBLOL_API_KEY (sent as x-api-key) and
-ADSBLOL_DAILY_BUDGET to the key's daily quota.
+ADSBLOL_DAILY_BUDGET to the key's daily quota. If the key is rejected, ADSBLOL_FALLBACK_KEY (quota
+ADSBLOL_FALLBACK_BUDGET) is used if set, then no key at all.
 """
 from __future__ import annotations
 import os, io, re, csv, gzip, json, math, time, random, sqlite3, logging, argparse, threading, urllib.request, urllib.error
@@ -73,7 +74,11 @@ MAX_INTERVAL_S = 60.0
 QUERY_JITTER_NM = 3.0          # Gaussian noise (std dev, NM) added to each query point; 0 = off
 TIME_JITTER = 0.15             # Gaussian noise on the wait between queries (fraction of interval); 0 = off
 DAILY_BUDGET = int(os.environ.get("ADSBLOL_DAILY_BUDGET") or 500)   # per UTC day; 500 = adsb.lol's keyless quota
-
+FALLBACK_BUDGET = int(os.environ.get("ADSBLOL_FALLBACK_BUDGET") or 1000)   # the fallback key's daily quota
+KEYLESS_BUDGET = 500
+KEY_RETRY_S = 3600.0           # a rejected key is tried again after this long
+LEARN_SHARE = 4                # score about 1 in this many past forecasts against the new positions
+LEARN_MIN = 50                 # ... but all of them when a batch has no more than this many
 BUDGET_BURST = 20              # queries that can go out back to back when someone starts looking
 DEMAND_PATH = "demand.json"    # written by feed_server.py: which circles people are viewing
 MIN_REVISIT_S = 20.0           # never the same circle more than once per 20 s
@@ -796,6 +801,26 @@ class QueryBudget:
             self.used = int(d.get("used", 0))
 
 
+@dataclass
+class Access:
+    """One way of using the adsb.lol API: a key (or none) with its own daily quota."""
+    name: str                              # used in logs and saved state; the key itself never is
+    key: str
+    budget: QueryBudget
+    rejected_until: float = 0.0
+
+
+def api_access(clock=time.time):
+    """The configured key, then the fallback key, then no key: the first one not rejected is used."""
+    key, fallback = ((os.environ.get(k) or "").strip() for k in ("ADSBLOL_API_KEY", "ADSBLOL_FALLBACK_KEY"))
+    if not key:
+        return [Access("no key", "", QueryBudget(DAILY_BUDGET, clock=clock))]
+    out = [Access("main key", key, QueryBudget(DAILY_BUDGET, clock=clock))]
+    if fallback and fallback != key:
+        out.append(Access("fallback key", fallback, QueryBudget(FALLBACK_BUDGET, clock=clock)))
+    return out + [Access("no key", "", QueryBudget(KEYLESS_BUDGET, clock=clock))]
+
+
 # ----------------------------------------------------------------------------- forecaster
 @dataclass
 class Candidate:
@@ -817,7 +842,8 @@ class Forecaster:
         # the query circles (see circles.py); hub terminal areas each sit wholly inside one of them
         self.cands = [Candidate(k, la, lo) for k, (la, lo) in CIRCLES.items()]
         self.rate = RateController(floor=min_interval)
-        self.budget = QueryBudget(DAILY_BUDGET, clock=clock)
+        self.access = api_access(clock)
+        self.api = self.access[0]              # the one in use
         self.demand_path = DEMAND_PATH         # "" = poll everywhere, as before demand weighting
         self.demand: dict = {}
         self._demand_warned = False
@@ -860,14 +886,28 @@ class Forecaster:
         return out
 
     # -- API
+    @property
+    def budget(self) -> QueryBudget:
+        return self.api.budget
+
+    def select_access(self, now):
+        """Use the first key that isn't currently rejected."""
+        api = next((a for a in self.access if now >= a.rejected_until), self.access[-1])
+        if api is not self.api:
+            logging.warning("adsb.lol: now using %s (%s)", api.name, api.budget.status(now))
+            self.api = api
+
     def _fetch_http(self, lat, lon):
         url = API_URL.format(lat=lat, lon=lon, r=RADIUS_NM)
-        headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
-        if os.environ.get("ADSBLOL_API_KEY"):
-            headers["x-api-key"] = os.environ["ADSBLOL_API_KEY"].strip()
+        headers = {"User-Agent": USER_AGENT, "Accept": "application/json", "Accept-Encoding": "gzip"}
+        if self.api.key:
+            headers["x-api-key"] = self.api.key
         req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=15) as r:
-            return json.loads(r.read().decode())
+            body = r.read()
+            if (r.headers.get("Content-Encoding") or "").lower() == "gzip":
+                body = gzip.decompress(body)
+        return json.loads(body.decode())
 
     # -- prediction (dead reckoning + route following)
     def use_route(self, tr: Track) -> bool:
@@ -961,6 +1001,11 @@ class Forecaster:
 
     # -- scheduling
     def choose_query(self, now: float):
+        # Circles that may be queried now: viewed recently (when demand weighting is on) and not just polled.
+        # Checked first, because scoring every aircraft is expensive and there is often nothing to score for.
+        if not any((not self.demand_path or c.name in self.demand) and now - c.last_attempt >= MIN_REVISIT_S
+                   for c in self.cands):
+            return None
         trs = list(self.tracks.values())
         clat = np.array([c.lat for c in self.cands]); clon = np.array([c.lon for c in self.cands])
         gain = np.zeros(len(self.cands))
@@ -995,10 +1040,19 @@ class Forecaster:
     # -- SWIM helpers
     def _attach_route(self, tr: Track):
         """Connect a new fix to its flight plan: route, assigned altitude and expected landing."""
-        fp = self._attach_plan(tr)
-        forecast_landing(tr, self.runways, fp.dep if fp else "", fp.arr if fp else "")
+        self._attach_routes([(tr, self._attach_plan(tr))])
+
+    def _attach_routes(self, pairs):
+        """The same for many (track, flight plan) pairs at once: matching routes in one batch is much cheaper."""
+        if self.swim is not None:
+            paths = self.swim.paths_for_plans([(fp, tr.lat, tr.lon, tr.trk, tr.on_ground) for tr, fp in pairs])
+            for (tr, _), p in zip(pairs, paths):
+                tr.route = p
+        for tr, fp in pairs:
+            forecast_landing(tr, self.runways, fp.dep if fp else "", fp.arr if fp else "")
 
     def _attach_plan(self, tr: Track):
+        """The track's flight plan, or None; fills in the assigned altitude."""
         if self.swim is None or swim_mod is None:
             return None
         fp = self.swim.plan_for(None if tr.hex.startswith("~") else tr.hex, tr.flight)
@@ -1008,7 +1062,6 @@ class Forecaster:
             tr.sel_alt = float(fp.assigned_alt)
         if not fp.hex and not tr.hex.startswith("~"):
             self.swim.store.upsert(fp.callsign, hex=tr.hex)
-        tr.route = self.swim.path_for_plan(fp, tr.lat, tr.lon, tr.trk, tr.on_ground)
         return fp
 
     def merge_swim(self, now):
@@ -1017,9 +1070,21 @@ class Forecaster:
             return 0
         n = 0
         samples = []
+        batch = {}                                         # key -> (new track, its flight plan, previous track)
+
+        def flush():
+            self._attach_routes([(tr, plan) for tr, plan, _ in batch.values()])
+            for key, (tr, _, old) in batch.items():
+                tr.phase = classify(tr)
+                self._carry_hist(old, tr, samples)
+                self.tracks[key] = tr
+            batch.clear()
+
         for fp in self.swim.store.recent_positions(now):
             hx = fp.hex or self.hex_for(fp.callsign, now)
             key = hx if hx else "~" + fp.callsign
+            if key in batch:                               # two callsigns for one aircraft: finish the first one
+                flush()
             old = self.tracks.get(key)
             if hx:
                 anon = self.tracks.pop("~" + fp.callsign, None)     # same flight, tracked before we knew its address
@@ -1037,11 +1102,9 @@ class Forecaster:
             tr = Track(key, fp.pos_t, fp.pos_lat, fp.pos_lon, alt, gs, trk, 0.0, vr, 0.0,
                        float(fp.assigned_alt) if fp.assigned_alt else float("nan"), False,
                        fp.callsign, last_query_t=now, src="swim")
-            self._attach_route(tr)
-            tr.phase = classify(tr)
-            self._carry_hist(old, tr, samples)
-            self.tracks[key] = tr
+            batch[key] = (tr, self._attach_plan(tr), old)
             n += 1
+        flush()
         self._learn(samples)
         return n
 
@@ -1080,6 +1143,8 @@ class Forecaster:
     def _learn(self, samples):
         if not samples:
             return
+        if len(samples) > LEARN_MIN:                       # an unbiased share is enough, and much cheaper
+            samples = samples[random.randrange(LEARN_SHARE)::LEARN_SHARE]
         olds = [o for o, _ in samples]
         tt = np.array([n.t for _, n in samples])
         tlat = np.array([n.lat for _, n in samples]); tlon = np.array([n.lon for _, n in samples])
@@ -1320,7 +1385,8 @@ class Forecaster:
                 "candidates": {c.name: {"last_t": c.last_t, "new_rate": c.new_rate, "expected": c.expected}
                                for c in self.cands},
                 "error_model": self.err.to_json(),
-                "rate": self.rate.to_json(), "budget": self.budget.to_json()}
+                "rate": self.rate.to_json(), "budget": self.access[0].budget.to_json(),
+                "other_budgets": {a.name: a.budget.to_json() for a in self.access[1:]}}
 
     def bootstrap(self, path):
         try:
@@ -1370,7 +1436,9 @@ class Forecaster:
         if st.get("rate"):
             self.rate.from_json(st["rate"])
         if st.get("budget"):
-            self.budget.from_json(st["budget"])
+            self.access[0].budget.from_json(st["budget"])
+        for a in self.access[1:]:
+            a.budget.from_json((st.get("other_budgets") or {}).get(a.name) or {})
         logging.info("bootstrapped %d tracks from %s (file %.0f s old)", n, path, now - gen)
         return n
 
@@ -1408,6 +1476,7 @@ class Forecaster:
         now = self.clock()
         self.expire(now)
         self.merge_swim(now)
+        self.select_access(now)
         if now < self.rate.pause_until or not self.budget.available(now):
             return
         self.refresh_demand(now)
@@ -1431,6 +1500,11 @@ class Forecaster:
                     ra = None
                 self.rate.throttled(now, ra)
                 logging.warning("429 from adsb.lol -> %s", self.rate.status(now))
+            elif e.code == 401:                            # key rejected: use the next one for a while
+                self.api.rejected_until = now + KEY_RETRY_S
+                logging.warning("adsb.lol rejected %s, trying it again in %.0f min", self.api.name, KEY_RETRY_S / 60)
+                if self.api is self.access[-1]:            # nothing left to fall back to
+                    self.rate.pause_until = now + KEY_RETRY_S
             elif e.code >= 500:
                 self.rate.server_error(now)
                 logging.warning("HTTP %s from adsb.lol, pausing 30 s", e.code)

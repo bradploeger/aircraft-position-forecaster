@@ -10,7 +10,7 @@ through `https://ads-b.arkturis.com`.
 | `swim_ingest.py` | FAA SWIM (SCDS) ingest: SFDPS and TFMS flight plans, routes, assigned altitudes and radar positions; NASR fix/airway lookup; IndustryLADD list |
 | `circles.py` | The 21 query circles, the 19 hub terminal areas, and the demand file shared by the other two |
 | `feed_server.py` | HTTP API over `feed.npz`, in the adsb.lol v2 format (`/v2/point/...`, `/v2/box/...`, `/v2/all`, `/v2/hex/...`, `/health`; `?path=1`, `?lead=`) |
-| `deploy/` | systemd units and the nginx location block |
+| `deploy/` | systemd units, the nginx location block, and a WireGuard script for an adsb.lol feeder (below) |
 
 ## Setup
 
@@ -30,6 +30,28 @@ Data the repo doesn't include (it's large or updated monthly):
 Run with `python3 adsb_forecaster.py` and `python3 feed_server.py --feed feed.npz --port 8090`
 (each has `--help`). With an adsb.lol key, put `ADSBLOL_API_KEY=...` and `ADSBLOL_DAILY_BUDGET=1000` (the key's quota) in
 `/etc/adsb-forecaster.env` (mode 600); the systemd unit reads it. Never commit the key.
+
+If adsb.lol rejects the key (HTTP 401), the forecaster switches to `ADSBLOL_FALLBACK_KEY` if one is set
+(`ADSBLOL_FALLBACK_BUDGET`, default 1000), then to no key (500 a day), and tries the rejected key again every
+hour. Each key's queries are counted separately. So with a feeder key as the main key:
+
+    ADSBLOL_API_KEY=<feeder key>
+    ADSBLOL_DAILY_BUDGET=7200
+    ADSBLOL_FALLBACK_KEY=<1,000-a-day key>
+
+## Feeding adsb.lol from another address
+
+adsb.lol recognises feeders by IP address. `deploy/adsb-feed-tunnel.sh` makes a Raspberry Pi receiver's feed
+arrive from the server's address, over WireGuard. Only adsb.lol's feed ports use the tunnel; everything else on
+the Pi keeps its normal connection. Allow the tunnel's UDP port (51820) in the server's firewall, then:
+
+```bash
+sudo bash adsb-feed-tunnel.sh server                  # on the server; writes feed-tunnel.conf
+sudo bash adsb-feed-tunnel.sh pi feed-tunnel.conf     # on the Pi, with that file copied over
+```
+
+`feed-tunnel.conf` holds a private key: delete both copies afterwards, and never commit it.
+`sudo bash adsb-feed-tunnel.sh uninstall` removes the tunnel from either machine.
 
 ## Saving adsb.lol queries
 

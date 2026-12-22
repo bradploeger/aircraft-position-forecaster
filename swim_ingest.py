@@ -426,18 +426,29 @@ class FlightPlanStore:
 
 
 # ============================================================================ XML parsing
-def local(tag):
-    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+class _LocalNames(dict):
+    """Tag or attribute name -> the name without its namespace, worked out once per distinct name."""
+    def __missing__(self, tag):
+        name = tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+        if len(self) < 10000:
+            self[tag] = name
+        return name
+
+
+_LOCAL = _LocalNames()
+local = _LOCAL.__getitem__
 
 
 def find_all(el, name):
-    return [e for e in el.iter() if local(e.tag) == name]
+    names = _LOCAL
+    return [e for e in el.iter() if names[e.tag] == name]
 
 
 def find1(el, *names):
+    loc = _LOCAL
     for n in names:
         for e in el.iter():
-            if local(e.tag) == n:
+            if loc[e.tag] == n:
                 return e
     return None
 
@@ -508,9 +519,9 @@ def alt_uom(el):
     return x * 100 if unit in ("FLIGHT_LEVEL", "FL") else x / 0.3048 if unit.startswith("MET") else x
 
 
-def adsb_address(fl):
+def adsb_address(name_values):
     """ICAO address of the tracked aircraft from a track message's supplemental data ('-A874A4')."""
-    for e in find_all(fl, "nameValue"):
+    for e in name_values:
         if attr(e, "name") == "ADSB_02M_52B":
             m = re.search(r"-([0-9A-Fa-f]{6})$", attr(e, "value") or "")
             return m[1].lower() if m and m[1] not in ("000000", "FFFFFF") else ""
@@ -524,9 +535,13 @@ def parse_sfdps(xml_text: str, store: FlightPlanStore):
     flights = find_all(root, "flight") or ([root] if local(root.tag) == "flight" else [])
     for fl in flights:
         # first element of each tag in the flight, in document order: one pass instead of one per field
-        idx = {}
+        idx, every = {}, {"route": [], "nameValue": []}
         for e in fl.iter():
-            idx.setdefault(local(e.tag), e)
+            name = _LOCAL[e.tag]
+            if name not in idx:
+                idx[name] = e
+            if name in every:
+                every[name].append(e)
         f1 = lambda *names: next((idx[n] for n in names if n in idx), None)
         fid = f1("flightIdentification")
         cs = attr(fid, "aircraftIdentification")
@@ -537,11 +552,11 @@ def parse_sfdps(xml_text: str, store: FlightPlanStore):
         kw = {}
         ad = f1("aircraftDescription")
         kw["gufi"] = text(f1("gufi"))
-        kw["hex"] = adsb_address(fl) or norm_hex(attr(ad, "aircraftAddress", "modeSCode"))
+        kw["hex"] = adsb_address(every["nameValue"]) or norm_hex(attr(ad, "aircraftAddress", "modeSCode"))
         kw["actype"] = text(find1(ad, "icaoModelIdentifier")) if ad is not None else None
         kw["dep"] = attr(f1("departure"), "departurePoint")
         kw["arr"] = attr(f1("arrival"), "arrivalPoint")
-        for rt in find_all(fl, "route"):
+        for rt in every["route"]:
             r = attr(rt, "nasRouteText", "rawRouteText", "routeText")
             if r:
                 kw["route"] = r
@@ -714,22 +729,44 @@ def route_geometry(pts):
     return RouteGeometry(pts)
 
 
-def build_path(lat, lon, trk, wpts, geo: RouteGeometry | None = None):
-    """Decide whether an aircraft is following its route; return the path ahead or None.
-    All legs are tested at once; only legs that pass the distance tests get the (rare) course check."""
-    if len(wpts) < 2:
-        return None
-    g = geo if geo is not None else RouteGeometry(wpts)
-    a_lat, a_lon, b_lat, b_lon = g.lat[:-1], g.lon[:-1], g.lat[1:], g.lon[1:]
-    # cross-track and along-track distance of the aircraft from every leg (cross_along, vectorised)
+def _leg_tests(a_lat, a_lon, leg, t12, lat, lon):
+    """Aircraft against route legs, element by element (cross_along, vectorised): distance from the leg's
+    start (radians), along-track and cross-track distance (NM), and whether the leg passes the distance tests."""
     d13 = gc_dist_v(a_lat, a_lon, lat, lon) / EARTH_NM
-    dt = np.radians(gc_brg_v(a_lat, a_lon, lat, lon)) - g.t12
+    dt = np.radians(gc_brg_v(a_lat, a_lon, lat, lon)) - t12
     xt = np.arcsin(np.clip(np.sin(d13) * np.sin(dt), -1, 1))
     at = np.arccos(np.clip(np.cos(d13) / np.maximum(np.cos(xt), 1e-12), -1, 1))
     at = np.where(np.cos(dt) < 0, -at, at) * EARTH_NM
     xt = xt * EARTH_NM
-    leg = g.leg
     ok = (leg >= 0.5) & (at >= -5) & (at <= leg + 2) & (np.abs(xt) < XTD_MAX_NM)
+    return d13, at, xt, ok
+
+
+def build_path(lat, lon, trk, wpts, geo: RouteGeometry | None = None):
+    """Decide whether an aircraft is following its route; return the path ahead or None.
+    All legs are tested at once; only legs that pass the distance tests get the (rare) course check."""
+    return build_paths([(lat, lon, trk, wpts, geo)])[0]
+
+
+def build_paths(items):
+    """build_path for many (lat, lon, trk, wpts, geo) at once: every leg of every route in one numpy pass."""
+    out = [None] * len(items)
+    todo = [(k, it, it[4] if it[4] is not None else RouteGeometry(it[3])) for k, it in enumerate(items) if len(it[3]) >= 2]
+    if not todo:
+        return out
+    sizes = [len(g.leg) for _, _, g in todo]
+    tests = _leg_tests(np.concatenate([g.lat[:-1] for _, _, g in todo]), np.concatenate([g.lon[:-1] for _, _, g in todo]),
+                       np.concatenate([g.leg for _, _, g in todo]), np.concatenate([g.t12 for _, _, g in todo]),
+                       np.repeat([float(it[0]) for _, it, _ in todo], sizes), np.repeat([float(it[1]) for _, it, _ in todo], sizes))
+    a = 0
+    for (k, (lat, lon, trk, wpts, _), g), n in zip(todo, sizes):
+        out[k] = _choose_path(lat, lon, trk, wpts, g, *(x[a:a + n] for x in tests))
+        a += n
+    return out
+
+
+def _choose_path(lat, lon, trk, wpts, g, d13, at, xt, ok):
+    leg = g.leg
     best = None
     for i in np.nonzero(ok)[0]:                            # in leg order, as before
         i = int(i)
@@ -999,6 +1036,16 @@ class SwimFusion:
         if fp is None or on_ground or not self.nav.points:
             return None
         return build_path(lat, lon, trk, fp.waypoints(self.nav), fp.geometry(self.nav))
+
+    def paths_for_plans(self, items):
+        """path_for_plan for many (fp, lat, lon, trk, on_ground) at once."""
+        out = [None] * len(items)
+        if self.nav.points:
+            k = [i for i, (fp, _, _, _, gnd) in enumerate(items) if fp is not None and not gnd]
+            paths = build_paths([(*items[i][1:4], items[i][0].waypoints(self.nav), items[i][0].geometry(self.nav)) for i in k])
+            for i, p in zip(k, paths):
+                out[i] = p
+        return out
 
     def status(self):
         c = self.store.counts

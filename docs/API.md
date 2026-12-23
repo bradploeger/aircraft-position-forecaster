@@ -1,0 +1,258 @@
+# Forecast server API
+
+Live aircraft over the lower 48 states, with forecasts up to 30 minutes ahead for flights on an FAA flight plan, plus airport cloud
+reports. It's free, and there is no key, no account and no tracking.
+
+**Base URL:** `https://ads-b.arkturis.com`
+
+```bash
+curl --compressed "https://ads-b.arkturis.com/v2/point/40.7/-73.9/25"
+```
+
+> **Not for navigation.** Positions can be late, wrong or missing, and forecasts are estimates. Don't use this for flying, separating
+> aircraft, or anything where a mistake could hurt someone.
+
+**Contents:** [Quick start](#quick-start) · [How it works](#how-it-works) · [Endpoints](#endpoints) · [Parameters](#parameters) ·
+[Aircraft fields](#aircraft-fields) · [Forecast paths](#forecast-paths) · [Cloud reports](#cloud-reports) · [Errors](#errors) ·
+[Limits and good manners](#limits-and-good-manners) · [Privacy](#privacy) · [Data terms](#data-terms) · [Run your own](#run-your-own)
+
+There is also a machine-readable description, [openapi.yaml](openapi.yaml), for generating clients.
+
+## Quick start
+
+Answers use the same JSON shape as the adsb.lol and ADSBExchange v2 APIs, so many existing clients work by changing the base URL.
+
+**Python** (no packages needed)
+
+```python
+import gzip, json, urllib.request
+
+req = urllib.request.Request("https://ads-b.arkturis.com/v2/point/40.7/-73.9/25",
+                             headers={"User-Agent": "my-project/1.0", "Accept-Encoding": "gzip"})
+with urllib.request.urlopen(req, timeout=10) as r:
+    body = r.read()
+    if r.headers.get("Content-Encoding") == "gzip":
+        body = gzip.decompress(body)
+for a in json.loads(body)["ac"]:
+    print(a.get("flight", "?"), a.get("t", ""), a["alt_baro"], a["dst"], "nm away")
+```
+
+**JavaScript** (works from any web page: CORS is open)
+
+```js
+const r = await fetch("https://ads-b.arkturis.com/v2/point/40.7/-73.9/25?path=1");
+if (!r.ok) throw new Error(`HTTP ${r.status}`);
+const { ac } = await r.json();
+const flights = ac.filter(a => a.type === "forecast");
+```
+
+## How it works
+
+The forecaster combines ADS-B positions from [adsb.lol](https://adsb.lol) with FAA flight plans, routes and radar positions. It writes a
+new set of forecasts every 5 seconds, and each answer is worked out for the moment you ask. There are two kinds of aircraft:
+
+| `type` | What the position is |
+|---|---|
+| `forecast` | An aircraft with an FAA route. Its position is moved along that route to now (or to `lead` seconds from now). |
+| `observed` | Any other aircraft. Its position is the last one actually reported, up to 2 minutes ago, and `seen_pos` says how old it is. It is never guessed forward. |
+
+**Coverage depends on demand.** adsb.lol allows a limited number of queries a day, so the forecaster only asks about areas where people are
+using SkyTag. Elsewhere you'll see fewer aircraft, or only those with FAA data. Your own API requests are always answered, but they don't make it look
+somewhere new.
+
+## Endpoints
+
+All are `GET` and return JSON. A trailing slash is allowed.
+
+| Path | Returns |
+|---|---|
+| `/v2/point/{lat}/{lon}/{nm}` | Aircraft within `nm` nautical miles (up to 250) of a point, nearest first |
+| `/v2/lat/{lat}/lon/{lon}/dist/{nm}` | The same, in adsb.lol's longer form |
+| `/v2/box/{south}/{north}/{west}/{east}` | Aircraft inside a box |
+| `/v2/all` | Every aircraft in the feed |
+| `/v2/hex/{hex}` | Aircraft by ICAO 24-bit address. Several: `/v2/hex/a1b2c3,a4d5e6` |
+| `/v2/callsign/{callsign}` | By callsign, such as `DAL1482` |
+| `/v2/reg/{registration}` | By registration, such as `N301DN` |
+| `/v2/clouds/{lat}/{lon}/{nm}` | Airport cloud reports within `nm` (up to 100) of a point. See [Cloud reports](#cloud-reports) |
+| `/health` | Whether the feed is fresh, and how many aircraft it holds |
+
+- Latitude and longitude are decimal degrees; west and south are negative. Write them as plain numbers (`40.7`, not `4.07e1`).
+- **Locations are rounded to 0.1°** for [privacy](#privacy), and the radius is widened by 4.5 nm so nothing near you is missed. You can get
+  aircraft slightly outside the radius you asked for. Boxes are rounded outward.
+- The hex, callsign and registration lookups take up to 100 values separated by commas, in upper or lower case. Any that aren't in the feed are simply left out.
+
+## Parameters
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `path=1` | off | Adds each forecast aircraft's [path](#forecast-paths) for up to the next 30 minutes |
+| `lead=SECONDS` | `0` | Moves `forecast` aircraft this far into the future, 0 to 900. `observed` aircraft stay where they were last seen |
+
+Both work on every aircraft endpoint. They do nothing on `/v2/clouds` and `/health`.
+
+## Aircraft fields
+
+This made-up example shows both kinds (`/v2/point/40.7/-73.9/40`):
+
+```json
+{
+  "ac": [
+    {
+      "hex": "a1b2c3", "type": "forecast", "flight": "DAL1482", "r": "N301DN", "t": "A321", "desc": "AIRBUS A-321",
+      "ownOp": "Delta Air Lines", "squawk": "2214", "category": "A3",
+      "lat": 40.75976, "lon": -73.95051, "alt_baro": 9005, "dep": "KLGA", "arr": "KATL",
+      "gs": 402.5, "track": 241.3, "baro_rate": 1250, "seen_pos": 4.5, "seen": 4.5,
+      "forecast": { "sigma_nm": 0.1, "phase": "terminal", "route": true, "lead_s": 0.0 },
+      "dst": 4.26, "dir": 327.4
+    },
+    {
+      "hex": "a4d5e6", "type": "observed", "flight": "N172SP", "r": "N172SP", "t": "C172", "desc": "CESSNA 172 Skyhawk",
+      "squawk": "1200", "category": "A1", "lat": 40.8123, "lon": -73.7011, "alt_baro": 2400,
+      "gs": 98.0, "track": 15.0, "baro_rate": 0, "seen_pos": 11.3, "seen": 11.3, "dst": 11.28, "dir": 53.2
+    }
+  ],
+  "msg": "No error", "now": 1798035230907, "total": 2, "ctime": 1798035230907, "ptime": 2, "feed_age_s": 0.3,
+  "attribution": "Contains data from adsb.lol (ODbL). ..."
+}
+```
+
+**A field is left out when its value isn't known**, so check before you use one. Only `type`, `lat`, `lon`, `alt_baro`, `seen` and
+`seen_pos` are always there.
+
+| Field | Meaning |
+|---|---|
+| `hex` | ICAO 24-bit address, lower case. Missing when an aircraft is known only from FAA data |
+| `type` | `forecast` or `observed` ([above](#how-it-works)) |
+| `flight` | Callsign |
+| `r`, `t`, `desc` | Registration, ICAO type code, and type in words |
+| `ownOp` | Owner or operator |
+| `category` | ADS-B emitter category, such as `A3` |
+| `squawk`, `emergency` | Transponder code and emergency state, as reported |
+| `flags` | Any of `military`, `interesting` and `pia` (a privacy address, not the aircraft's permanent one) |
+| `lat`, `lon` | Position in degrees |
+| `alt_baro` | Altitude in feet, or the string `"ground"` |
+| `gs`, `track`, `baro_rate` | Ground speed (knots), track (degrees true) and vertical speed (feet per minute), from the last report |
+| `dep`, `arr` | Departure and arrival airports as filed with the FAA, such as `KLGA`, `LGA` or `1N7` |
+| `seen_pos`, `seen` | Seconds between the last real report and the position shown. Both are the same here |
+| `forecast.sigma_nm` | Expected error of the position, in nautical miles |
+| `forecast.phase` | `ground`, `terminal`, `route`, `turning`, `climb_desc` or `cruise` |
+| `forecast.route` | `true`: it's following an FAA route |
+| `forecast.lead_s` | The `lead` you asked for |
+| `forecast.arrive_s` | With `path=1`: seconds until it should have landed, if known |
+| `dst`, `dir` | Distance (nm) and bearing (degrees true) from the **rounded** point. Point searches only. For exact figures, work them out from your own position |
+
+Around the list:
+
+| Field | Meaning |
+|---|---|
+| `total` | Number of aircraft in `ac` |
+| `now`, `ctime` | When the answer was made, in milliseconds since 1970 (UTC) |
+| `ptime` | Milliseconds it took |
+| `feed_age_s` | Age of the forecasts behind it. Normally under 10 |
+| `stale` | `true` when they're over a minute old. Otherwise left out |
+| `attribution` | Credit to pass on. See [Data terms](#data-terms) |
+
+## Forecast paths
+
+With `path=1`, each `forecast` aircraft gets a list of points along its route:
+
+```json
+"path": [[29.7, 40.733, -74.007, 9600, 0.22], [59.7, 40.706, -74.064, 10200, 0.34], [119.7, 40.652, -74.178, 11400, 0.58]]
+```
+
+Each point is `[seconds from now, latitude, longitude, altitude in feet, expected error in nm]`. Points start 30 seconds apart and spread out to
+5 minutes apart, and the list ends early if the flight should land first. To move an aircraft smoothly, start at its `lat`/`lon` at time 0 and draw straight lines
+between points; then you only need to ask again every 10 seconds or so.
+
+## Cloud reports
+
+`/v2/clouds/{lat}/{lon}/{nm}` returns what airports in and near the lower 48 last reported about the sky, from the National Weather
+Service. It works even when the traffic feed is down.
+
+```json
+{
+  "stations": [
+    { "id": "KJFK", "lat": 40.639, "lon": -73.764, "elev_ft": 10, "t": 1798033860,
+      "layers": [["FEW", 4100], ["BKN", 7500], ["BKN", 18000]] }
+  ],
+  "now": 1798035230, "attribution": "NOAA/NWS Aviation Weather Center"
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `id`, `lat`, `lon` | Airport or weather station |
+| `elev_ft` | Its height above sea level, in feet |
+| `t` | When it reported, in **seconds** since 1970 (UTC). Reports older than 100 minutes are left out |
+| `layers` | `[cover, feet above the airport]` for each layer. Add `elev_ft` for the height above sea level |
+
+- Cover is `FEW`, `SCT` (scattered), `BKN` (broken: more than half the sky) or `OVC` (overcast: all of it). When fog or snow hides the sky,
+  it's `OVC` at the height you can see up to.
+- An empty `layers` means clear, but many automatic stations only look up to 12,000 ft.
+- Stations that didn't report on the sky are left out.
+
+## Errors
+
+Errors are JSON with a `msg`, except the rate limit, which is answered by the web server in front with its own HTML page.
+
+| Status | Meaning | What to do |
+|---|---|---|
+| `400` | A bad coordinate, box or `lead` | Fix the request |
+| `403` | A method other than `GET` or `OPTIONS` | Use `GET` |
+| `404` | No such endpoint | Check the path |
+| `429` | You're over the [rate limit](#limits-and-good-manners) | Wait a few seconds, and longer each time it happens |
+| `500` | Something broke | Try again later |
+| `502`, `504` | The server is restarting or overloaded | Try again in a minute |
+| `503` | No traffic feed newer than 15 minutes, or no cloud reports yet | Try again in a minute |
+
+An aircraft that isn't in the feed is **not** an error: you get `200` with an empty `ac`.
+
+## Limits and good manners
+
+- **5 requests a second for each IP address**, with bursts of up to 20.
+- **Asking more than once every 5 seconds gains nothing** for traffic, since forecasts are remade that often. With `path=1`, every 10 seconds is
+  plenty. For clouds, ask every 5 minutes.
+- Ask once for an area rather than once per aircraft. For several aircraft, put them in one request.
+- For the whole country, use one `/v2/all` instead of tiling points.
+- Accept gzip, which makes answers several times smaller.
+- Send a `User-Agent` that names your project. Leave out anything personal.
+
+This runs on one small server that somebody pays for out of pocket. There's no uptime promise, and things may change. To slow down bulk scrapers without
+accounts or tracking, a small [proof-of-work step](proof-of-work.md) is being considered; it isn't in place, and nothing here needs it.
+
+## Privacy
+
+- Locations are rounded to 0.1° (about 11 km) as soon as a request is read.
+- No access log is written, by this server or by the web server in front of it, and your IP address isn't passed on to this program. The
+  web server holds it briefly in memory to apply the rate limit.
+- To decide where to look for aircraft, the server keeps the name of a circle 500 nm across and a time. It never keeps coordinates.
+- No cookies, accounts, analytics or history. Each new set of forecasts overwrites the last.
+- Your requests aren't passed on to adsb.lol, the FAA or the National Weather Service.
+- Aircraft on the FAA's **LADD** list, whose owners asked not to be shown publicly, are left out of everything.
+
+The code is all in this repository, so you can check. It follows [this manifesto](https://bradploeger.com/manifesto/).
+
+## Data terms
+
+| Source | Terms |
+|---|---|
+| ADS-B positions: [adsb.lol](https://adsb.lol) | [Open Database License (ODbL) 1.0](https://opendatacommons.org/licenses/odbl/1-0/) |
+| Flight plans, routes and radar positions: FAA SWIM | May be shared in derived form. Don't present it as FAA data or use it for operations that affect the National Airspace System, and respect the LADD list |
+| Cloud reports: NOAA/National Weather Service | U.S. public domain. Credit is appreciated, and don't suggest NWS endorses you |
+
+What the ODbL asks of you, in short (the license itself is what counts):
+
+- **Give credit** wherever people see the data or something made with it. For example: "Contains information from adsb.lol, which is made available under the
+  Open Database License (ODbL)", with links to both.
+- **Share alike:** if you publish a database built from this one, offer it under the ODbL too.
+- **Keep it open:** don't lock it up with technical measures unless you also offer an unlocked copy.
+
+The traffic database served here is offered under the ODbL for the same reason. `/v2/all?path=1` returns all of it, and this repository holds the
+method that makes it.
+
+## Run your own
+
+The [README](../README.md) covers setup. You need Python 3.9 or later, an adsb.lol connection and, for forecasts, your own FAA SWIM account. Once it's
+running, try `curl http://127.0.0.1:8090/health`.
+
+Found a mistake, or want something added? [Open an issue](https://github.com/bradploeger/aircraft-position-forecaster/issues).

@@ -20,6 +20,9 @@ Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
   /v2/box/{south}/{north}/{west}/{east} aircraft inside a lat/lon box
   /v2/all                               every aircraft (lower 48)
   /v2/hex/{hex}  /v2/callsign/{cs}  /v2/reg/{reg}
+  /v2/clouds/{lat}/{lon}/{nm}           airport cloud reports within nm (max 100) of a point, from the National Weather
+                                        Service: {"stations": [{id, lat, lon, elev_ft, t, layers: [[cover, ft above
+                                        the airport], ...]}]}; no layers = clear. Still answers when traffic is down
   /health                               feed age and counts (for monitoring)
 Query parameters
   lead=SECONDS   positions this far ahead of now (0-900, default 0)
@@ -54,6 +57,7 @@ from urllib.parse import urlsplit, parse_qs
 import numpy as np
 
 from circles import circle_for, DemandRecorder
+from clouds import Clouds, MAX_RADIUS_NM as CLOUDS_MAX_NM
 
 EARTH_NM = 3440.065
 PRIVACY_ROUND_DEG = 0.1
@@ -295,6 +299,7 @@ ROUTES = [
     (re.compile(rf"^/v2/lat/{NUM}/lon/{NUM}/dist/{NUM}/?$"), "point"),
     (re.compile(rf"^/v2/point/{NUM}/{NUM}/{NUM}/?$"), "point"),
     (re.compile(rf"^/v2/box/{NUM}/{NUM}/{NUM}/{NUM}/?$"), "box"),
+    (re.compile(rf"^/v2/clouds/{NUM}/{NUM}/{NUM}/?$"), "clouds"),
     (re.compile(r"^/v2/all/?$"), "all"),
     (re.compile(r"^/v2/hex/([0-9a-fA-F,]{6,})/?$"), "hex"),
     (re.compile(r"^/v2/callsign/([A-Za-z0-9,]{2,})/?$"), "callsign"),
@@ -307,6 +312,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "TrafficFeed/1.0"
     feed: Feed = None
     demand: DemandRecorder = None
+    clouds: Clouds = None
     auth: dict = {}                         # version -> secret; empty = count every request as demand
     cache: dict = {}
     cache_lock = threading.Lock()
@@ -364,13 +370,22 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 break
         else:
-            return self._send(404, {"msg": "unknown endpoint; see /health and the README"})
+            return self._send(404, {"msg": "unknown endpoint; see https://github.com/bradploeger/aircraft-position-forecaster/blob/main/docs/API.md"})
 
         if kind == "health":
             age = time.time() - feed.gen if feed.gen else None
             return self._send(200 if age is not None and age < STALE_FAIL_S else 503,
                               {"aircraft": feed.n, "feed_age_s": None if age is None else round(age, 1),
                                "leads": feed.leads.tolist()}, max_age=0)
+        if kind == "clouds":
+            lat, lon, r = (float(x) for x in m.groups())
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180) or r <= 0:
+                return self._send(400, {"msg": "bad coordinates"})
+            if self.clouds is None or not self.clouds.loaded:
+                return self._send(503, {"msg": "no cloud reports yet"}, max_age=0)
+            # Rounded like every other location, and not counted as demand
+            near = self.clouds.near(round_coord(lat), round_coord(lon), min(r, CLOUDS_MAX_NM) + ROUND_PAD_NM)
+            return self._send(200, {"stations": near, "now": int(time.time()), "attribution": "NOAA/NWS Aviation Weather Center"}, max_age=60)
         if not feed.gen or time.time() - feed.gen > STALE_FAIL_S:
             return self._send(503, {"msg": "traffic feed unavailable"}, max_age=0)
 
@@ -446,6 +461,7 @@ def main():
     ap.add_argument("--demand", default=None,
                     help="where to write the demand file for adsb_forecaster.py (default: demand.json beside the "
                          "feed file; empty string = don't record demand)")
+    ap.add_argument("--no-clouds", dest="clouds", action="store_false", help="don't fetch airport cloud reports")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     Handler.feed = Feed(args.feed)
@@ -460,6 +476,8 @@ def main():
         Handler.demand = DemandRecorder(dpath)
         Handler.demand.flush(force=True)
         threading.Thread(target=_flush_loop, args=(Handler.demand,), daemon=True).start()
+    if args.clouds:
+        Handler.clouds = Clouds().start()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
     logging.info("traffic feed on http://%s:%d (feed: %s, %d aircraft)", args.host, args.port, args.feed,

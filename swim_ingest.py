@@ -33,7 +33,7 @@ each monthly release).
 Requires: Python 3.9+, numpy, solace-pubsubplus (pip install solace-pubsubplus)
 """
 from __future__ import annotations
-import os, re, csv, json, math, time, glob, logging, threading, argparse
+import os, re, sys, csv, json, math, time, glob, logging, threading, argparse
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 import numpy as np
@@ -87,6 +87,7 @@ PLANS_VERSION = 2                  # format of swim_plans.json
 WAYPOINTS_IDLE_S = 600             # drop a plan's expanded route when unused this long (rebuilt if needed again)
 PLANS_SAVE_EVERY_S = 600          # flight plans saved for restarts (SWIM resends what a restart misses)
 POS_MAX_AGE_S = 90                 # SWIM positions older than this are not used for gap filling
+AIRPORTS_POS_AGE_S = 900            # an FAA track this recent says which flight the aircraft is on
 XTD_MAX_NM = 8.0                   # max cross-track distance to count as "on route"
 TRACK_DIFF_MAX = 45.0              # max angle between aircraft track and route leg
 DIRECT_DIFF_MAX = 12.0             # heading straight at a later route point -> "cleared direct"
@@ -220,6 +221,7 @@ class NavData:
 
 LATLON_RE = re.compile(r"^(\d{2})(\d{2})?([NS])(\d{3})(\d{2})?([EW])$")   # 3407N11145W / 34N111W
 FRD_RE = re.compile(r"^([A-Z]{2,5})(\d{3})(\d{3})$")                       # fix-radial-distance
+AIRPORT_RE = re.compile(r"^[A-Z0-9]{3,4}$")
 AIRWAY_RE = re.compile(r"^[A-Z]{1,2}\d{1,4}[A-Z]?$")
 
 
@@ -332,7 +334,7 @@ class FlightPlanStore:
         self.lock = threading.Lock()
         self.by_call: dict[str, FlightPlan] = {}
         self.hex_index: dict[str, str] = {}
-        self.ident: dict[str, list] = {}       # gufi -> [hex, type, updated]
+        self.ident: dict[str, list] = {}       # gufi -> [hex, type, updated, departure, arrival]
         self.counts = {"sfdps": 0, "tfms": 0, "parsed": 0, "errors": 0}
 
     def upsert(self, callsign, **kw):
@@ -347,8 +349,9 @@ class FlightPlanStore:
             if gufi:
                 # Callsigns are reused, so the airframe is remembered per flight (gufi). Plans for a later
                 # flight can arrive while this one is airborne: only a position switches flights.
-                idn = self.ident.setdefault(gufi, ["", "", 0.0])
+                idn = self.ident.setdefault(gufi, ["", "", 0.0, "", ""])
                 idn[0] = kw.get("hex") or idn[0]; idn[1] = kw.get("actype") or idn[1]; idn[2] = time.time()
+                idn[3] = sys.intern(kw.get("dep") or idn[3]); idn[4] = sys.intern(kw.get("arr") or idn[4])
                 if kw.get("pos_t") is not None and (fp.pos_t is None or kw["pos_t"] >= fp.pos_t):
                     if fp.gufi != gufi:
                         fp.hex, fp.assigned_alt = "", None
@@ -384,6 +387,18 @@ class FlightPlanStore:
                 if fp and not fp.closed:
                     return fp
         return None
+
+    def airports(self, fp, now, on_route):
+        """(departure, arrival) codes of the flight fp is on now, "" where unknown.
+
+        A plan for the callsign's next flight replaces fp.dep and fp.arr while this one is still airborne, so
+        they come from the flight (gufi) the FAA is tracking. Without a recent track, they are trusted only
+        when the aircraft is on the plan's route (on_route)."""
+        with self.lock:
+            idn = self.ident.get(fp.gufi) if fp.gufi and fp.pos_t is not None and now - fp.pos_t <= AIRPORTS_POS_AGE_S else None
+            dep, arr = (idn[3], idn[4]) if idn else (fp.dep, fp.arr) if on_route else ("", "")
+        # Flights filed in the air can start or end at a fix or a radial and distance instead of an airport.
+        return tuple(x if AIRPORT_RE.match(x) else "" for x in (dep, arr))
 
     def recent_positions(self, now, max_age=POS_MAX_AGE_S):
         with self.lock:
@@ -432,7 +447,8 @@ class FlightPlanStore:
         n = 0
         current = doc.get("version", 1) >= PLANS_VERSION
         if current:
-            self.ident = doc.get("ident") or {}
+            # older files have no airports here
+            self.ident = {g: (v + ["", ""])[:5] for g, v in (doc.get("ident") or {}).items()}
         for d in doc.get("plans", []):
             if not current:                # older files hold altitudes that were scaled wrongly
                 d["assigned_alt"] = d["pos_alt"] = d["pos_t"] = None

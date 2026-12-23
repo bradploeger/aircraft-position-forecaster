@@ -166,14 +166,14 @@ between points; then you only need to ask again every 10 seconds or so.
 
 ## Cloud reports
 
-`/v2/clouds/{lat}/{lon}/{nm}` returns what airports in and near the lower 48 last reported about the sky, from the National Weather
+`/v2/clouds/{lat}/{lon}/{nm}` returns what airports in and near the lower 48 last reported about the sky and visibility, from the National Weather
 Service. It works even when the traffic feed is down.
 
 ```json
 {
   "stations": [
     { "id": "KJFK", "lat": 40.639, "lon": -73.764, "elev_ft": 10, "t": 1798033860,
-      "layers": [["FEW", 4100], ["BKN", 7500], ["BKN", 18000]] }
+      "layers": [["FEW", 4100], ["BKN", 7500], ["BKN", 18000]], "vis_sm": 10.0 }
   ],
   "now": 1798035230, "attribution": "NOAA/NWS Aviation Weather Center"
 }
@@ -185,6 +185,7 @@ Service. It works even when the traffic feed is down.
 | `elev_ft` | Its height above sea level, in feet |
 | `t` | When it reported, in **seconds** since 1970 (UTC). Reports older than 100 minutes are left out |
 | `layers` | `[cover, feet above the airport]` for each layer. Add `elev_ft` for the height above sea level |
+| `vis_sm` | How far you can see at ground level, in statute miles. `10` means 10 or more. Left out when not reported |
 
 - Cover is `FEW`, `SCT` (scattered), `BKN` (broken: more than half the sky) or `OVC` (overcast: all of it). When fog or snow hides the sky,
   it's `OVC` at the height you can see up to.

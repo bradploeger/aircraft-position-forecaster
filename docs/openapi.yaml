@@ -190,6 +190,7 @@ components:
               lon: {type: number}
               elev_ft: {type: integer}
               t: {type: integer, format: int64, description: Seconds since 1970}
+              vis_sm: {type: number, minimum: 0, maximum: 10, description: Visibility in statute miles. 10 means 10 or more. Left out when not reported.}
               layers:
                 type: array
                 description: '[FEW, SCT, BKN or OVC; feet above the airport]. Empty means clear.'

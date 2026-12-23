@@ -74,6 +74,8 @@ All are `GET` and return JSON. A trailing slash is allowed.
 | `/v2/callsign/{callsign}` | By callsign, such as `DAL1482` |
 | `/v2/reg/{registration}` | By registration, such as `N301DN` |
 | `/v2/clouds/{lat}/{lon}/{nm}` | Airport cloud reports within `nm` (up to 100) of a point. See [Cloud reports](#cloud-reports) |
+| `/v2/storms/{lat}/{lon}/{nm}` | 3D weather radar around a point. See [3D weather radar](#3d-weather-radar) |
+| `/v2/storms/us` | The same for the whole lower 48, in coarser cells |
 | `/health` | Whether the feed is fresh, and how many aircraft it holds |
 
 - Latitude and longitude are decimal degrees; west and south are negative. Write them as plain numbers (`40.7`, not `4.07e1`).
@@ -88,7 +90,7 @@ All are `GET` and return JSON. A trailing slash is allowed.
 | `path=1` | off | Adds each forecast aircraft's [path](#forecast-paths) for up to the next 30 minutes |
 | `lead=SECONDS` | `0` | Moves `forecast` aircraft this far into the future, 0 to 900. `observed` aircraft stay where they were last seen |
 
-Both work on every aircraft endpoint. They do nothing on `/v2/clouds` and `/health`.
+Both work on every aircraft endpoint. They do nothing on `/v2/clouds`, `/v2/storms` and `/health`.
 
 ## Aircraft fields
 
@@ -191,6 +193,26 @@ Service. It works even when the traffic feed is down.
   it's `OVC` at the height you can see up to.
 - An empty `layers` means clear, but many automatic stations only look up to 12,000 ft.
 - Stations that didn't report on the sky are left out.
+
+## 3D weather radar
+
+`/v2/storms/{lat}/{lon}/{nm}` returns the newest scan of the National Weather Service's MRMS radar mosaic as a block of cells. `nm` is rounded
+up to 30, 60, 100 or 150. `/v2/storms/us` returns the whole lower 48 in 0.1° cells and 1 km layers. Both work when the traffic feed is down.
+
+The answer is binary: a 4-byte little-endian length, a JSON header of that length, then one byte per cell. Each byte is reflectivity in dBZ, and
+0 means no echo **or no radar coverage**. Cells run west to east, then north to south, then bottom to top.
+
+| Header field | Meaning |
+|---|---|
+| `nx`, `ny`, `nz` | Cells in each direction. Empty layers at the top are left off |
+| `north`, `west` | Centre of the first cell, in degrees |
+| `step` | Cell size in degrees: 0.01 up to 60 nm, 0.02 above that (each cell keeps the strongest echo in it), 0.1 for `us` |
+| `z0`, `dz` | Height of the lowest layer and the spacing, in km above sea level |
+| `time` | When the scan was made (UTC). Scans older than 20 minutes aren't served |
+| `max_dbz` | The strongest echo in the block |
+
+The server downloads radar only while someone is asking for it. The first request usually gets `503` with `"loading": true`; ask again every few
+seconds. A `503` without `loading` means radar is unavailable, and a `404` means the point is outside the mosaic.
 
 ## Errors
 

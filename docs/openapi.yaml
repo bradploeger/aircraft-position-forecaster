@@ -80,6 +80,23 @@ paths:
         - {$ref: '#/components/parameters/path'}
         - {$ref: '#/components/parameters/lead'}
       responses: *traffic
+  /v2/storms/{lat}/{lon}/{nm}:
+    get:
+      summary: 3D weather radar around a point (binary; see the API guide)
+      parameters:
+        - { name: lat, in: path, required: true, schema: { type: number } }
+        - { name: lon, in: path, required: true, schema: { type: number } }
+        - { name: nm, in: path, required: true, description: Rounded up to 30, 60, 100 or 150, schema: { type: number } }
+      responses:
+        "200": { description: Header length, JSON header and one byte of dBZ per cell, content: { application/octet-stream: { schema: { type: string, format: binary } } } }
+        "404": { description: Outside the radar mosaic }
+        "503": { description: "Radar unavailable, or still loading (loading is true: ask again in a few seconds)" }
+  /v2/storms/us:
+    get:
+      summary: 3D weather radar for the whole lower 48, in 0.1 degree cells (binary; see the API guide)
+      responses:
+        "200": { description: Same format as the area endpoint, content: { application/octet-stream: { schema: { type: string, format: binary } } } }
+        "503": { description: Radar unavailable or still loading }
   /v2/clouds/{lat}/{lon}/{nm}:
     get:
       operationId: getClouds

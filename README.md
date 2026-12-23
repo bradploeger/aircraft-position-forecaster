@@ -11,6 +11,7 @@ through `https://ads-b.arkturis.com`.
 | `circles.py` | The 21 query circles, the 19 hub terminal areas, and the demand file shared by the other two |
 | `feed_server.py` | HTTP API over `feed.npz`, in the adsb.lol v2 format (`/v2/point/...`, `/v2/box/...`, `/v2/all`, `/v2/hex/...`, `/health`; `?path=1`, `?lead=`) |
 | `clouds.py` | Airport cloud reports from the National Weather Service, for SkyTag's "above clouds" check. Run it on its own to test the download |
+| `storms.py` | 3D weather radar from the National Weather Service's MRMS mosaic, for the website's 3D views. Run it on its own to test the download |
 | `deploy/` | systemd units, the nginx location block, and a WireGuard script for an adsb.lol feeder (below) |
 
 **Using the API?** See the [API guide](docs/API.md) for every endpoint and field, with examples, limits, privacy and data terms, or the
@@ -73,15 +74,22 @@ polls where someone is looking:
   rest of the day, with a burst of 20 when someone starts looking. Unused queries roll into later in the day.
 - `--demand ""` turns demand weighting off and polls everywhere, as before.
 
-`/v2/clouds` requests don't count.
+`/v2/clouds` and `/v2/storms` requests don't count.
 
 Both services must share a working directory (or pass matching `--demand` paths).
+
+## 3D weather radar
+
+`/v2/storms` downloads nothing until someone asks, then fetches the newest scan at most every 4 minutes until 10 minutes
+after the last request. Each scan is about 30 MB to download, so a viewer watching costs roughly 0.5 GB an hour, however many
+people are watching. Measured on one scan (December 23, 2026): 7 s of CPU, about 20 MB held in memory, and a peak of 270 MB while
+loading. It needs Pillow (`venv/bin/pip install -r requirements.txt`); `--no-storms` turns it off.
 
 ## Privacy
 
 Request coordinates are rounded to 0.1° and nothing writes an access log, so no user location finer than
 0.1° is stored. `demand.json` holds only circle names and times. LADD aircraft are removed from every public output.
-Cloud reports are downloaded for the whole country at once, so the weather service can't tell where anyone is looking.
+Cloud reports and radar are downloaded for the whole country at once, so the weather service can't tell where anyone is looking.
 
 ## Data terms
 

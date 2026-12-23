@@ -1,4 +1,6 @@
 numpy
+# 3D weather radar (storms.py); without it, everything else still works:
+pillow
 # Optional, faster JSON for the state files (falls back to the standard library):
 orjson
 # Only needed for FAA SWIM:

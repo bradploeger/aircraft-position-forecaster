@@ -24,6 +24,9 @@ Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
                                         Service: {"stations": [{id, lat, lon, elev_ft, t, layers: [[cover, ft above
                                         the airport], ...], vis_sm}]}; no layers = clear.
                                         vis_sm = visibility in statute miles, 10 = 10 or more. Still answers when traffic is down
+  /v2/storms/{lat}/{lon}/{nm}           3D weather radar around a point (max 150 nm), binary: see storms.py. 503 with
+                                        {"loading": true} while the first scan downloads (about 20 s); ask again then
+  /v2/storms/us                         the same for the whole lower 48, coarser (0.1 degree cells)
   /health                               feed age and counts (for monitoring)
 Query parameters
   lead=SECONDS   positions this far ahead of now (0-900, default 0)
@@ -49,7 +52,7 @@ circle's name and the time are kept. /v2/all and the hex/callsign/reg lookups ca
 count for nothing.
 
 Run:  python3 feed_server.py --feed feed.npz --port 8090
-Requires: Python 3.9+, numpy
+Requires: Python 3.9+, numpy, Pillow
 """
 from __future__ import annotations
 import os, re, hmac, json, math, time, gzip, hashlib, logging, argparse, threading
@@ -59,6 +62,10 @@ import numpy as np
 
 from circles import circle_for, DemandRecorder
 from clouds import Clouds, MAX_RADIUS_NM as CLOUDS_MAX_NM
+try:
+    from storms import Storms
+except ImportError:             # Pillow isn't installed: everything else still works
+    Storms = None
 
 EARTH_NM = 3440.065
 PRIVACY_ROUND_DEG = 0.1
@@ -301,6 +308,8 @@ ROUTES = [
     (re.compile(rf"^/v2/point/{NUM}/{NUM}/{NUM}/?$"), "point"),
     (re.compile(rf"^/v2/box/{NUM}/{NUM}/{NUM}/{NUM}/?$"), "box"),
     (re.compile(rf"^/v2/clouds/{NUM}/{NUM}/{NUM}/?$"), "clouds"),
+    (re.compile(r"^/v2/storms/us/?$"), "storms"),
+    (re.compile(rf"^/v2/storms/{NUM}/{NUM}/{NUM}/?$"), "storms"),
     (re.compile(r"^/v2/all/?$"), "all"),
     (re.compile(r"^/v2/hex/([0-9a-fA-F,]{6,})/?$"), "hex"),
     (re.compile(r"^/v2/callsign/([A-Za-z0-9,]{2,})/?$"), "callsign"),
@@ -314,6 +323,7 @@ class Handler(BaseHTTPRequestHandler):
     feed: Feed = None
     demand: DemandRecorder = None
     clouds: Clouds = None
+    storms = None
     auth: dict = {}                         # version -> secret; empty = count every request as demand
     cache: dict = {}
     cache_lock = threading.Lock()
@@ -335,6 +345,20 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Cache-Control", f"public, max-age={max_age}" if code == 200 else "no-store")
         if gz:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_storms(self, gz):
+        plain = "gzip" not in (self.headers.get("Accept-Encoding") or "")
+        body = gzip.decompress(gz) if plain else gz
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "public, max-age=60")
+        if not plain:
             self.send_header("Content-Encoding", "gzip")
         self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
@@ -387,6 +411,18 @@ class Handler(BaseHTTPRequestHandler):
             # Rounded like every other location, and not counted as demand
             near = self.clouds.near(round_coord(lat), round_coord(lon), min(r, CLOUDS_MAX_NM) + ROUND_PAD_NM)
             return self._send(200, {"stations": near, "now": int(time.time()), "attribution": "NOAA/NWS Aviation Weather Center"}, max_age=60)
+        if kind == "storms":
+            lat, lon, r = (float(x) for x in m.groups() or (0, 0, 1))
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180) or r <= 0:
+                return self._send(400, {"msg": "bad coordinates"})
+            if self.storms is None:
+                return self._send(503, {"msg": "storms are turned off on this server"}, max_age=0)
+            scan = self.storms.current()
+            if scan is None:
+                return self._send(503, {"msg": "radar unavailable"} if self.storms.error else {"msg": "loading the latest scan", "loading": True}, max_age=0)
+            # Rounded like every other location, and not counted as demand
+            body = scan.us if not m.groups() else self.storms.answer(scan, round_coord(lat), round_coord(lon), r)
+            return self._send_storms(body) if body else self._send(404, {"msg": "outside the radar mosaic (lower 48)"})
         if not feed.gen or time.time() - feed.gen > STALE_FAIL_S:
             return self._send(503, {"msg": "traffic feed unavailable"}, max_age=0)
 
@@ -463,6 +499,7 @@ def main():
                     help="where to write the demand file for adsb_forecaster.py (default: demand.json beside the "
                          "feed file; empty string = don't record demand)")
     ap.add_argument("--no-clouds", dest="clouds", action="store_false", help="don't fetch airport cloud reports")
+    ap.add_argument("--no-storms", dest="storms", action="store_false", help="don't serve 3D weather radar")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     Handler.feed = Feed(args.feed)
@@ -479,6 +516,10 @@ def main():
         threading.Thread(target=_flush_loop, args=(Handler.demand,), daemon=True).start()
     if args.clouds:
         Handler.clouds = Clouds().start()
+    if args.storms and Storms:
+        Handler.storms = Storms().start()
+    elif args.storms:
+        logging.warning("storms: off, because Pillow isn't installed (pip install -r requirements.txt)")
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
     logging.info("traffic feed on http://%s:%d (feed: %s, %d aircraft)", args.host, args.port, args.feed,

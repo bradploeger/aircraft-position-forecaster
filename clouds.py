@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""
+Airport cloud reports (METARs) for SkyTag, so it can tell when an aircraft is probably hidden above the clouds.
+
+Downloads the National Weather Service's file of every current report from aviationweather.gov every few minutes,
+the way NWS asks frequent users to, and answers from memory. NWS sees one request for the whole file from this
+server and never learns where anyone is.
+"""
+from __future__ import annotations
+import csv, gzip, io, logging, math, re, threading, time, urllib.error, urllib.request
+from datetime import datetime
+
+URL = "https://aviationweather.gov/data/cache/metars.cache.csv.gz"
+USER_AGENT = "arkturis-forecaster/1"
+EVERY_S = 300                # the file is rebuilt every minute; stations report about once an hour, or when weather changes
+RETRY_S = 60
+MAX_AGE_S = 100 * 60         # an older report says little about the sky now
+MAX_BYTES = 60_000_000
+BOX = (23.0, 51.0, -127.5, -64.0)    # south, north, west, east: the same area as the traffic feed
+MAX_RADIUS_NM = 100
+
+_LAYER = re.compile(r"^(FEW|SCT|BKN|OVC|VV)(\d{3})(?:CB|TCU|///)?$")
+_CLEAR = {"CLR", "SKC", "NCD", "NSC", "CAVOK"}
+_END = {"RMK", "TEMPO", "BECMG", "NOSIG", "PROB30", "PROB40"}   # after these come remarks and forecasts, not the sky now
+
+
+def sky(raw):
+    """Cloud layers in a METAR as [[cover, feet above the airport], ...] ([] = clear), or None if it doesn't say."""
+    layers, said = [], False
+    for tok in raw.replace("=", " ").split():
+        if tok in _END:
+            break
+        m = _LAYER.match(tok)
+        if m:
+            said = True
+            # VV is how far up you can see into fog or snow that hides the sky: overcast, as far as anyone looking up can tell
+            layers.append(["OVC" if m[1] == "VV" else m[1], int(m[2]) * 100])
+        elif tok in _CLEAR:
+            said = True
+        elif re.match(r"^(FEW|SCT|BKN|OVC|VV)///", tok):
+            return None                   # clouds of unknown height
+    return layers if said else None
+
+
+def parse(text, now=None):
+    """The reports in a metars.cache.csv file that say something about the sky, newest per station."""
+    now = time.time() if now is None else now
+    lines = text.splitlines()
+    head = next((i for i, l in enumerate(lines[:20]) if l.startswith("raw_text,")), None)
+    if head is None:
+        raise ValueError("no header row")
+    rows = csv.reader(io.StringIO("\n".join(lines[head:])))
+    col = {}
+    for i, name in enumerate(next(rows)):
+        col.setdefault(name.strip(), i)     # the cloud columns repeat; only the first of each name counts
+    need = [col[k] for k in ("raw_text", "station_id", "observation_time", "latitude", "longitude", "elevation_m")]
+    out = {}
+    for r in rows:
+        try:
+            raw, sid, t, lat, lon, elev = (r[i] for i in need)
+            lat, lon, elev = float(lat), float(lon), float(elev)
+            t = datetime.fromisoformat(t.strip().replace("Z", "+00:00")).timestamp()
+        except (IndexError, ValueError):
+            continue
+        if not (BOX[0] <= lat <= BOX[1] and BOX[2] <= lon <= BOX[3]) or not -500 < elev < 5000 or not -600 < now - t < MAX_AGE_S:
+            continue
+        layers = sky(raw)
+        if layers is None or (sid in out and out[sid]["t"] >= t):
+            continue
+        out[sid] = {"id": sid, "lat": round(lat, 3), "lon": round(lon, 3), "elev_ft": round(elev * 3.28084), "t": int(t), "layers": layers}
+    return list(out.values())
+
+
+class Clouds:
+    def __init__(self):
+        self.reports, self.loaded = [], 0.0
+        self._tag = None
+
+    def load(self):
+        """Fetches the file if it has changed."""
+        req = urllib.request.Request(URL, headers={"User-Agent": USER_AGENT})
+        if self._tag:
+            req.add_header("If-None-Match", self._tag)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                data = r.read(MAX_BYTES)
+                tag = r.headers.get("ETag")
+        except urllib.error.HTTPError as e:
+            if e.code == 304:
+                self.loaded = time.time()
+                return
+            raise
+        if data[:2] == b"\x1f\x8b":
+            with gzip.GzipFile(fileobj=io.BytesIO(data)) as z:
+                data = z.read(MAX_BYTES)
+        found = parse(data.decode("utf-8", "replace"))
+        if not found:
+            raise ValueError("no usable reports")
+        self.reports, self.loaded, self._tag = found, time.time(), tag
+
+    def near(self, lat, lon, nm):
+        """Current reports within nm of a point."""
+        now, k, out = time.time(), math.cos(math.radians(lat)), []
+        for r in self.reports:
+            if now - r["t"] < MAX_AGE_S and math.hypot(r["lat"] - lat, (r["lon"] - lon) * k) * 60 <= nm:
+                out.append(r)
+        return out
+
+    def run(self):
+        fails = 0
+        while True:
+            try:
+                self.load()
+                if fails or not self._tag:
+                    logging.info("clouds: %d airport reports", len(self.reports))
+                fails = 0
+            except Exception as e:
+                fails += 1
+                if fails in (1, 10):
+                    logging.warning("clouds: %s: %s", type(e).__name__, e)
+            time.sleep(EVERY_S if not fails else min(RETRY_S * fails, 1800))
+
+    def start(self):
+        threading.Thread(target=self.run, daemon=True).start()
+        return self
+
+
+if __name__ == "__main__":
+    c = Clouds()
+    c.load()
+    n = sum(any(l[0] == "OVC" for l in r["layers"]) for r in c.reports)
+    print(f"{len(c.reports)} airports report their sky; {n} are overcast. For example: {c.reports[0]}")

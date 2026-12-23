@@ -10,6 +10,7 @@ through `https://ads-b.arkturis.com`.
 | `swim_ingest.py` | FAA SWIM (SCDS) ingest: SFDPS and TFMS flight plans, routes, assigned altitudes and radar positions; NASR fix/airway lookup; IndustryLADD list |
 | `circles.py` | The 21 query circles, the 19 hub terminal areas, and the demand file shared by the other two |
 | `feed_server.py` | HTTP API over `feed.npz`, in the adsb.lol v2 format (`/v2/point/...`, `/v2/box/...`, `/v2/all`, `/v2/hex/...`, `/health`; `?path=1`, `?lead=`) |
+| `clouds.py` | Airport cloud reports from the National Weather Service, for SkyTag's "above clouds" check. Run it on its own to test the download |
 | `deploy/` | systemd units, the nginx location block, and a WireGuard script for an adsb.lol feeder (below) |
 
 ## Setup
@@ -69,12 +70,15 @@ polls where someone is looking:
   rest of the day, with a burst of 20 when someone starts looking. Unused queries roll into later in the day.
 - `--demand ""` turns demand weighting off and polls everywhere, as before.
 
+`/v2/clouds` requests don't count.
+
 Both services must share a working directory (or pass matching `--demand` paths).
 
 ## Privacy
 
 Request coordinates are rounded to 0.1° and nothing writes an access log, so no user location finer than
 0.1° is stored. `demand.json` holds only circle names and times. LADD aircraft are removed from every public output.
+Cloud reports are downloaded for the whole country at once, so the weather service can't tell where anyone is looking.
 
 ## Data terms
 

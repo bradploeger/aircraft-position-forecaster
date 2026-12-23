@@ -167,6 +167,8 @@ class Track:
     route: object = None       # swim_ingest.RoutePath when the aircraft is following its route
     end: float = math.inf      # forecast time of landing: nothing is forecast to fly past this
     land: tuple = None         # touchdown (lat, lon, elevation) when lined up with a runway; reached at 'end'
+    dep: str = ""              # airports of the flight it is on, from its FAA flight plan ("" if unknown)
+    arr: str = ""
     hist: list = None          # past states (one per HIST_EVERY_S) used to score long-horizon forecasts
 
 
@@ -1071,6 +1073,10 @@ class Forecaster:
                 tr.route = p
         for tr, fp in pairs:
             forecast_landing(tr, self.runways, fp.dep if fp else "", fp.arr if fp else "")
+            if fp is None or (fp.hex and fp.hex != tr.hex and not tr.hex.startswith("~")):
+                tr.dep = tr.arr = ""                       # no plan, or another aircraft using the callsign
+            else:
+                tr.dep, tr.arr = self.swim.store.airports(fp, time.time(), tr.route is not None)
 
     def _attach_plan(self, tr: Track):
         """The track's flight plan, or None; fills in the assigned altitude."""
@@ -1334,7 +1340,7 @@ class Forecaster:
                     "emergency": inf.get("emergency"),
                     "flags": [f for f in (flags or []) if f != "ladd"] or None,
                     "gs": round(tr.gs, 1), "track": round(tr.trk, 1), "vr": round(tr.vr), "ground": tr.on_ground,
-                    "phase": tr.phase, "route": fc, "age": 0.0,
+                    "phase": tr.phase, "route": fc, "age": 0.0, "dep": tr.dep or None, "arr": tr.arr or None,
                     # fc: forecast along FAA route data. False: "p" holds the last real position at every lead.
                     "fc": fc, "arrive": None}
                 c = tr.__dict__["_feed"] = (ladd, m)

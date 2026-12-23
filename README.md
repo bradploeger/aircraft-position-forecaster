@@ -114,6 +114,11 @@ the age of that report) for up to 2 minutes, then dropped until it is seen again
 dead-reckoned in a straight line. The forecaster still dead-reckons internally to choose its queries
 and learn error rates, but those estimates are never published.
 
+Aircraft with an FAA flight plan also carry `dep` and `arr`, the departure and arrival airports as filed
+(`KLGA`, `LGA`, `1N7`). They come from the flight the FAA is tracking, not just the latest plan for the
+callsign, because the plan for its next leg often arrives while it is still flying this one. LADD aircraft
+are left out of the feed entirely, so their airports are never published.
+
 Forecasts are estimates, not for navigation.
 
 ## Manifesto

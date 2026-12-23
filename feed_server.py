@@ -11,6 +11,8 @@ gets "type": "forecast": its position for the moment of the request (or ?lead= s
 later, up to 15 min) along that route, and with ?path=1 its forecast path. Every other
 aircraft gets "type": "observed": its last real position, with "seen_pos" giving how old
 that is (at most 2 min), no path and no forecast block. Nothing is dead-reckoned.
+"dep" and "arr" are the departure and arrival airports from the FAA flight plan, as filed
+(KLGA, LGA, 1N7); each is left out when unknown.
 
 Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
   /v2/lat/{lat}/lon/{lon}/dist/{nm}     aircraft within nm (max 250) of a point
@@ -255,6 +257,7 @@ def build(feed: Feed, sel, lead, want_path, center=None):
                    "squawk": m.get("squawk"), "category": m.get("category"), "emergency": m.get("emergency"),
                    "lat": round(float(lat[i]), 5), "lon": round(float(lon[i]), 5),
                    "alt_baro": "ground" if feed.ground[i] else int(alt[i]),
+                   "dep": m.get("dep"), "arr": m.get("arr"),
                    "gs": m.get("gs"), "track": m.get("track"), "baro_rate": m.get("vr"),
                    "seen_pos": round(seen, 1), "seen": round(seen, 1),
                    "forecast": {"sigma_nm": round(float(sig[i]), 2), "phase": m.get("phase"),

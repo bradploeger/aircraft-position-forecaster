@@ -370,7 +370,7 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 break
         else:
-            return self._send(404, {"msg": "unknown endpoint; see /health and the README"})
+            return self._send(404, {"msg": "unknown endpoint; see https://github.com/bradploeger/aircraft-position-forecaster/blob/main/docs/API.md"})
 
         if kind == "health":
             age = time.time() - feed.gen if feed.gen else None

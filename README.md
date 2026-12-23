@@ -13,6 +13,9 @@ through `https://ads-b.arkturis.com`.
 | `clouds.py` | Airport cloud reports from the National Weather Service, for SkyTag's "above clouds" check. Run it on its own to test the download |
 | `deploy/` | systemd units, the nginx location block, and a WireGuard script for an adsb.lol feeder (below) |
 
+**Using the API?** See the [API guide](docs/API.md) for every endpoint and field, with examples, limits, privacy and data terms, or the
+[OpenAPI description](docs/openapi.yaml).
+
 ## Setup
 
 ```bash
@@ -84,6 +87,7 @@ Cloud reports are downloaded for the whole country at once, so the weather servi
 
 adsb.lol data is ODbL (share-alike, attribution). FAA SWIM data may be redistributed in derived form but not
 described as FAA data, isn't for operational (NAS-impacting) use, and requires honouring the LADD list.
+
 ## Query circles
 
 adsb.lol answers one 250 NM circle per query. 21 circles cover the lower 48, the Florida Keys and the

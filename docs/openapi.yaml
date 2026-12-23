@@ -1,0 +1,196 @@
+openapi: 3.0.3
+info:
+  title: Aircraft position forecast server
+  version: "2"
+  description: >-
+    Live aircraft over the lower 48 states with forecasts for flights on an FAA flight plan, plus airport cloud reports.
+    Free, with no key. Not for navigation. Full guide: https://github.com/bradploeger/aircraft-position-forecaster/blob/main/docs/API.md
+  license: {name: ODbL-1.0 (traffic data), url: https://opendatacommons.org/licenses/odbl/1-0/}
+servers: [{url: https://ads-b.arkturis.com}]
+security: []
+paths:
+  /v2/point/{lat}/{lon}/{nm}:
+    get:
+      operationId: getAircraftNearPoint
+      summary: Aircraft within a radius of a point, nearest first
+      parameters:
+        - {$ref: '#/components/parameters/lat'}
+        - {$ref: '#/components/parameters/lon'}
+        - {name: nm, in: path, required: true, description: Radius in nautical miles. More than 250 is treated as 250., schema: {type: number, exclusiveMinimum: true, minimum: 0}}
+        - {$ref: '#/components/parameters/path'}
+        - {$ref: '#/components/parameters/lead'}
+      responses: &traffic
+        '200': {description: Aircraft. The list is empty when there are none., content: {application/json: {schema: {$ref: '#/components/schemas/Traffic'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '429': {description: Over the rate limit (5 a second for each address with bursts of 20). The body is HTML.}
+        '503': {$ref: '#/components/responses/Error'}
+  /v2/lat/{lat}/lon/{lon}/dist/{nm}:
+    get:
+      operationId: getAircraftNearPointLong
+      summary: Same as /v2/point, in adsb.lol's longer form
+      parameters:
+        - {$ref: '#/components/parameters/lat'}
+        - {$ref: '#/components/parameters/lon'}
+        - {name: nm, in: path, required: true, schema: {type: number, exclusiveMinimum: true, minimum: 0}}
+        - {$ref: '#/components/parameters/path'}
+        - {$ref: '#/components/parameters/lead'}
+      responses: *traffic
+  /v2/box/{south}/{north}/{west}/{east}:
+    get:
+      operationId: getAircraftInBox
+      summary: Aircraft inside a box
+      parameters:
+        - {name: south, in: path, required: true, schema: {type: number}}
+        - {name: north, in: path, required: true, schema: {type: number}}
+        - {name: west, in: path, required: true, schema: {type: number}}
+        - {name: east, in: path, required: true, schema: {type: number}}
+        - {$ref: '#/components/parameters/path'}
+        - {$ref: '#/components/parameters/lead'}
+      responses: *traffic
+  /v2/all:
+    get:
+      operationId: getAllAircraft
+      summary: Every aircraft in the feed
+      parameters: [{$ref: '#/components/parameters/path'}, {$ref: '#/components/parameters/lead'}]
+      responses: *traffic
+  /v2/hex/{hex}:
+    get:
+      operationId: getAircraftByHex
+      summary: Aircraft by ICAO 24-bit address
+      parameters:
+        - {name: hex, in: path, required: true, description: One or more separated by commas (up to 100), schema: {type: string, pattern: '^[0-9a-fA-F,]{6,}$'}}
+        - {$ref: '#/components/parameters/path'}
+        - {$ref: '#/components/parameters/lead'}
+      responses: *traffic
+  /v2/callsign/{callsign}:
+    get:
+      operationId: getAircraftByCallsign
+      summary: Aircraft by callsign
+      parameters:
+        - {name: callsign, in: path, required: true, description: One or more separated by commas (up to 100), schema: {type: string, pattern: '^[A-Za-z0-9,]{2,}$'}}
+        - {$ref: '#/components/parameters/path'}
+        - {$ref: '#/components/parameters/lead'}
+      responses: *traffic
+  /v2/reg/{registration}:
+    get:
+      operationId: getAircraftByRegistration
+      summary: Aircraft by registration
+      parameters:
+        - {name: registration, in: path, required: true, description: One or more separated by commas (up to 100), schema: {type: string, pattern: '^[A-Za-z0-9,-]{2,}$'}}
+        - {$ref: '#/components/parameters/path'}
+        - {$ref: '#/components/parameters/lead'}
+      responses: *traffic
+  /v2/clouds/{lat}/{lon}/{nm}:
+    get:
+      operationId: getClouds
+      summary: Airport cloud reports near a point
+      parameters:
+        - {$ref: '#/components/parameters/lat'}
+        - {$ref: '#/components/parameters/lon'}
+        - {name: nm, in: path, required: true, description: Radius in nautical miles. More than 100 is treated as 100., schema: {type: number, exclusiveMinimum: true, minimum: 0}}
+      responses:
+        '200': {description: Reports from the last 100 minutes, content: {application/json: {schema: {$ref: '#/components/schemas/Clouds'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '429': {description: Over the rate limit. The body is HTML.}
+        '503': {$ref: '#/components/responses/Error'}
+  /health:
+    get:
+      operationId: getHealth
+      summary: Whether the traffic feed is fresh
+      responses:
+        '200': &health
+          description: Feed newer than 15 minutes
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [aircraft, feed_age_s, leads]
+                properties:
+                  aircraft: {type: integer}
+                  feed_age_s: {type: number, nullable: true}
+                  leads: {type: array, items: {type: number}, description: Seconds ahead at which paths have points}
+        '503': {<<: *health, description: No feed newer than 15 minutes}
+components:
+  parameters:
+    lat: {name: lat, in: path, required: true, description: Latitude. Rounded to 0.1 degree., schema: {type: number, minimum: -90, maximum: 90}, example: 40.7}
+    lon: {name: lon, in: path, required: true, description: Longitude. Rounded to 0.1 degree., schema: {type: number, minimum: -180, maximum: 180}, example: -73.9}
+    path: {name: path, in: query, description: 1 adds forecast paths, schema: {type: string, enum: ['0', '1', 'true', 'yes'], default: '0'}}
+    lead: {name: lead, in: query, description: Seconds ahead for forecast aircraft (0 to 900), schema: {type: number, default: 0}}
+  responses:
+    Error: {description: What went wrong, content: {application/json: {schema: {type: object, required: [msg], properties: {msg: {type: string}}}}}}
+  schemas:
+    Traffic:
+      type: object
+      required: [ac, msg, now, total, ctime, ptime, feed_age_s, attribution]
+      properties:
+        ac: {type: array, items: {$ref: '#/components/schemas/Aircraft'}}
+        msg: {type: string}
+        now: {type: integer, format: int64, description: Milliseconds since 1970}
+        ctime: {type: integer, format: int64}
+        ptime: {type: integer}
+        total: {type: integer}
+        feed_age_s: {type: number}
+        stale: {type: boolean, description: Present and true when the feed is over a minute old}
+        attribution: {type: string}
+    Aircraft:
+      type: object
+      description: Fields are left out when unknown
+      required: [type, lat, lon, alt_baro, seen, seen_pos]
+      properties:
+        hex: {type: string}
+        type: {type: string, enum: [forecast, observed]}
+        flight: {type: string}
+        r: {type: string}
+        t: {type: string}
+        desc: {type: string}
+        ownOp: {type: string}
+        category: {type: string}
+        squawk: {type: string}
+        emergency: {type: string}
+        flags: {type: array, items: {type: string, enum: [military, interesting, pia]}}
+        lat: {type: number}
+        lon: {type: number}
+        alt_baro: {oneOf: [{type: integer}, {type: string, enum: [ground]}]}
+        gs: {type: number, description: Knots}
+        track: {type: number, description: Degrees true}
+        baro_rate: {type: number, description: Feet per minute}
+        dep: {type: string}
+        arr: {type: string}
+        seen_pos: {type: number}
+        seen: {type: number}
+        dst: {type: number, description: Nautical miles from the rounded point}
+        dir: {type: number, description: Degrees true from the rounded point}
+        forecast:
+          type: object
+          required: [sigma_nm, phase, route, lead_s]
+          properties:
+            sigma_nm: {type: number}
+            phase: {type: string, enum: [ground, terminal, route, turning, climb_desc, cruise]}
+            route: {type: boolean}
+            lead_s: {type: number}
+            arrive_s: {type: number}
+        path:
+          type: array
+          description: '[seconds from now, lat, lon, altitude ft, expected error nm]'
+          items: {type: array, minItems: 5, maxItems: 5, items: {type: number}}
+    Clouds:
+      type: object
+      required: [stations, now, attribution]
+      properties:
+        now: {type: integer, format: int64, description: Seconds since 1970}
+        attribution: {type: string}
+        stations:
+          type: array
+          items:
+            type: object
+            required: [id, lat, lon, elev_ft, t, layers]
+            properties:
+              id: {type: string}
+              lat: {type: number}
+              lon: {type: number}
+              elev_ft: {type: integer}
+              t: {type: integer, format: int64, description: Seconds since 1970}
+              layers:
+                type: array
+                description: '[FEW, SCT, BKN or OVC; feet above the airport]. Empty means clear.'
+                items: {type: array, minItems: 2, maxItems: 2, items: {oneOf: [{type: string}, {type: integer}]}}

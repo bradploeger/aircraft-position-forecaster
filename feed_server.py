@@ -22,7 +22,8 @@ Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
   /v2/hex/{hex}  /v2/callsign/{cs}  /v2/reg/{reg}
   /v2/clouds/{lat}/{lon}/{nm}           airport cloud reports within nm (max 100) of a point, from the National Weather
                                         Service: {"stations": [{id, lat, lon, elev_ft, t, layers: [[cover, ft above
-                                        the airport], ...]}]}; no layers = clear. Still answers when traffic is down
+                                        the airport], ...], vis_sm}]}; no layers = clear.
+                                        vis_sm = visibility in statute miles, 10 = 10 or more. Still answers when traffic is down
   /health                               feed age and counts (for monitoring)
 Query parameters
   lead=SECONDS   positions this far ahead of now (0-900, default 0)

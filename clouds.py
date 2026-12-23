@@ -42,6 +42,18 @@ def sky(raw):
     return layers if said else None
 
 
+def visibility(v):
+    """The file's visibility column in statute miles. "10+" and "6+" mean at least that, so they count as 10: no limit worth
+    speaking of. None if it isn't given."""
+    v = v.strip()
+    if v.endswith("+"):
+        return 10.0
+    try:
+        return min(round(float(v), 2), 10.0) if float(v) >= 0 else None
+    except ValueError:
+        return None
+
+
 def parse(text, now=None):
     """The reports in a metars.cache.csv file that say something about the sky, newest per station."""
     now = time.time() if now is None else now
@@ -53,11 +65,11 @@ def parse(text, now=None):
     col = {}
     for i, name in enumerate(next(rows)):
         col.setdefault(name.strip(), i)     # the cloud columns repeat; only the first of each name counts
-    need = [col[k] for k in ("raw_text", "station_id", "observation_time", "latitude", "longitude", "elevation_m")]
+    need = [col[k] for k in ("raw_text", "station_id", "observation_time", "latitude", "longitude", "elevation_m", "visibility_statute_mi")]
     out = {}
     for r in rows:
         try:
-            raw, sid, t, lat, lon, elev = (r[i] for i in need)
+            raw, sid, t, lat, lon, elev, vis = (r[i] for i in need)
             lat, lon, elev = float(lat), float(lon), float(elev)
             t = datetime.fromisoformat(t.strip().replace("Z", "+00:00")).timestamp()
         except (IndexError, ValueError):
@@ -68,6 +80,9 @@ def parse(text, now=None):
         if layers is None or (sid in out and out[sid]["t"] >= t):
             continue
         out[sid] = {"id": sid, "lat": round(lat, 3), "lon": round(lon, 3), "elev_ft": round(elev * 3.28084), "t": int(t), "layers": layers}
+        vis = visibility(vis)
+        if vis is not None:
+            out[sid]["vis_sm"] = vis
     return list(out.values())
 
 

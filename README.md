@@ -97,7 +97,7 @@ asks, then the newest GOES-East and GOES-West cloud layers and cloud tops (about
 and the radar, until 10 minutes after the last request. Building one takes a few seconds. When `satclouds.py` already has the newest GOES-East file, that copy is used instead of a second download. It needs h5py; `--no-cloud3d` turns it off.
 `deploy/nginx-msclo.conf` serves it under its own name, msclo.arkturis.com. Tests: `python3 -m unittest discover tests`.
 
-It keeps the last two hours of national pictures as a loop (`/v2/clouds/us/frames`), and `motion.py` works out how the weather is
+It keeps the last eight hours of national pictures as a loop (`/v2/clouds/us/frames`), and `motion.py` works out how the weather is
 moving from them, for smooth playback and an hour's look ahead in the viewer. After a restart, the gaps are filled from NOAA's archives.
 
 **Object storage (optional, recommended).** With these in `/etc/adsb-forecaster.env`, the server publishes the national radar, the

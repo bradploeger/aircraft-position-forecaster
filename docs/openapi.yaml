@@ -124,7 +124,7 @@ paths:
   /v2/clouds/us/frames:
     get:
       operationId: getClouds3dFrames
-      summary: The last two hours of national cloud pictures, and how the weather is moving (see the API guide, "The loop")
+      summary: The last eight hours of national cloud pictures, and how the weather is moving (see the API guide, "The loop")
       responses:
         "200": { description: "frames (id, time, radar), motion (or null), motion_time, forecast_min, backfilling, now", content: { application/json: { schema: { type: object } } } }
         "503": { description: 3D clouds are turned off }
@@ -136,7 +136,7 @@ paths:
         - { name: id, in: path, required: true, description: "As listed by /v2/clouds/us/frames, such as 20261225T1931Z", schema: { type: string, pattern: '^\d{8}T\d{4}Z$' } }
       responses:
         "200": { description: Header length, JSON header and two planes, content: { application/octet-stream: { schema: { type: string, format: binary } } } }
-        "404": { description: Not in the loop (it keeps two hours) }
+        "404": { description: Not in the loop (it keeps eight hours) }
   /v2/clouds/{lat}/{lon}/{nm}:
     get:
       operationId: getClouds

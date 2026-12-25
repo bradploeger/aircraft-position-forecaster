@@ -49,6 +49,29 @@ def latest(bucket, product="ABI-L2-CCLC", now=None, load=_get):
     raise ValueError(f"no recent {product} in {bucket}")
 
 
+def at(bucket, product, when, load=_get, slack_s=90):
+    """Key of the last file of a product that started no later than `when` (plus slack_s), for building past pictures."""
+    for back in (0, 1):
+        t = when - timedelta(hours=back)
+        found = re.findall(r"<Key>([^<]+\.nc)</Key>", load(f"https://{bucket}.s3.amazonaws.com/?list-type=2&prefix={product}/{t:%Y/%j/%H}/").decode())
+        ok = [k for k in found if scan_time(k) <= when + timedelta(seconds=slack_s)]
+        if ok:
+            return max(ok, key=scan_time)
+    raise ValueError(f"no {product} in {bucket} before {when:%H:%M}")
+
+
+def times(bucket, product, start, end, load=_get):
+    """Start times of a product's files between two times, oldest first."""
+    out, t = set(), start.replace(minute=0, second=0, microsecond=0)
+    while t <= end:
+        for k in re.findall(r"<Key>([^<]+\.nc)</Key>", load(f"https://{bucket}.s3.amazonaws.com/?list-type=2&prefix={product}/{t:%Y/%j/%H}/").decode()):
+            s = scan_time(k)
+            if start <= s <= end:
+                out.add(s)
+        t += timedelta(hours=1)
+    return sorted(out)
+
+
 def scan_time(key):
     """Scan start time from a GOES file name (..._sYYYYJJJHHMMSSt_...)."""
     s = re.search(r"_s(\d{13})\d?_", key)[1]

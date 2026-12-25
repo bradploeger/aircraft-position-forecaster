@@ -14,7 +14,9 @@ through `https://ads-b.arkturis.com`.
 | `satclouds.py` | Live cloud cover by height band from the GOES-East satellite, added to the cloud reports. Needs h5py. Run it on its own to test the download |
 | `storms.py` | 3D weather radar from the National Weather Service's MRMS mosaic, for the website's 3D views. Run it on its own to test the download |
 | `goes.py` | GOES-East and GOES-West cloud layers: download, decoding, fixed-grid reprojection with parallax removed, and merging, for `cloud3d.py` (`satclouds.py` stays GOES-East only, as served in `/v2/clouds`) |
-| `cloud3d.py` | MSCLO, the 3D clouds, rain and snow at `/v2/clouds/us`: satellite cloud layers, airport cloud bases and MRMS radar in one volume. Run it on its own to build one |
+| `cloud3d.py` | MSCLO, the 3D clouds, rain and snow at `/v2/clouds/us`: satellite cloud layers, airport cloud bases and MRMS radar in one volume, and the two-hour loop. Run it on its own to build one |
+| `motion.py` | How the weather is moving, from two pictures of the loop (block matching at three heights) |
+| `objstore.py`, `publish.py` | Object storage (S3 compatible, such as Linode's): publishes the national pictures and the loop for viewers to read from the bucket |
 | `deploy/` | systemd units, the nginx location block, and a WireGuard script for an adsb.lol feeder (below) |
 
 **Using the API?** See the [API guide](docs/API.md) for every endpoint and field, with examples, limits, privacy and data terms, or the
@@ -94,6 +96,24 @@ loading. It needs Pillow (`venv/bin/pip install -r requirements.txt`); `--no-sto
 asks, then the newest GOES-East and GOES-West cloud layers and cloud tops (about 1.4 MB every 5 minutes) are merged with the airport reports
 and the radar, until 10 minutes after the last request. Building one takes a few seconds. When `satclouds.py` already has the newest GOES-East file, that copy is used instead of a second download. It needs h5py; `--no-cloud3d` turns it off.
 `deploy/nginx-msclo.conf` serves it under its own name, msclo.arkturis.com. Tests: `python3 -m unittest discover tests`.
+
+It keeps the last two hours of national pictures as a loop (`/v2/clouds/us/frames`), and `motion.py` works out how the weather is
+moving from them, for smooth playback and an hour's look ahead in the viewer. After a restart, the gaps are filled from NOAA's archives.
+
+**Object storage (optional, recommended).** With these in `/etc/adsb-forecaster.env`, the server publishes the national radar, the
+national clouds and the loop to a public bucket (`publish.py`), so web pages read them from there and only close-up radar comes to this
+server. The loop is also read back from the bucket after a restart. While it's set, the national pictures keep being built even when no
+one asks this server for them.
+
+```
+MSCLO_S3_ENDPOINT=https://us-east-1.linodeobjects.com
+MSCLO_S3_BUCKET=arkturis-msclo
+MSCLO_S3_ACCESS_KEY=...
+MSCLO_S3_SECRET_KEY=...
+# MSCLO_S3_REGION=us-east-1     (only if it isn't the endpoint's first label)
+```
+
+The key needs read and write access to the bucket. The server turns on CORS for the bucket when it starts.
 
 ## Privacy
 

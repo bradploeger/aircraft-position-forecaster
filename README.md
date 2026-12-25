@@ -11,6 +11,7 @@ through `https://ads-b.arkturis.com`.
 | `circles.py` | The 21 query circles, the 19 hub terminal areas, and the demand file shared by the other two |
 | `feed_server.py` | HTTP API over `feed.npz`, in the adsb.lol v2 format (`/v2/point/...`, `/v2/box/...`, `/v2/all`, `/v2/hex/...`, `/health`; `?path=1`, `?lead=`) |
 | `clouds.py` | Airport cloud reports from the National Weather Service, for SkyTag's "above clouds" check. Run it on its own to test the download |
+| `satclouds.py` | Live cloud cover by height band from the GOES-East satellite, added to the cloud reports. Needs h5py. Run it on its own to test the download |
 | `storms.py` | 3D weather radar from the National Weather Service's MRMS mosaic, for the website's 3D views. Run it on its own to test the download |
 | `deploy/` | systemd units, the nginx location block, and a WireGuard script for an adsb.lol feeder (below) |
 

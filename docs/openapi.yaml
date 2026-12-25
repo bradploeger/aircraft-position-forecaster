@@ -212,3 +212,17 @@ components:
                 type: array
                 description: '[FEW, SCT, BKN or OVC; feet above the airport]. Empty means clear.'
                 items: {type: array, minItems: 2, maxItems: 2, items: {oneOf: [{type: string}, {type: integer}]}}
+        sat:
+          type: object
+          description: Live cloud cover from GOES-East, on a 0.1 degree grid around the point. Left out when there's no scan from the last 15 minutes.
+          required: [t, north, west, step, nx, ny, bands_ft, cover, attribution]
+          properties:
+            t: {type: integer, format: int64, description: When the scan started, seconds since 1970}
+            north: {type: number, description: Northern edge of the first row, degrees}
+            west: {type: number, description: Western edge of the first column, degrees}
+            step: {type: number, description: Cell size in degrees}
+            nx: {type: integer}
+            ny: {type: integer}
+            bands_ft: {type: array, items: {type: integer}, description: 'Bottom of each height band, feet above sea level. The last band goes to the top of the sky.'}
+            cover: {type: string, format: byte, description: 'Base64 of nx*ny bytes per band, band by band, rows north to south: percent of the sky covered, 0-100; 255 = no reading.'}
+            attribution: {type: string}

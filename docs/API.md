@@ -194,6 +194,27 @@ Service. It works even when the traffic feed is down.
 - An empty `layers` means clear, but many automatic stations only look up to 12,000 ft.
 - Stations that didn't report on the sky are left out.
 
+### Satellite cloud cover
+
+When there's a scan from the last 15 minutes, the answer also has `sat`: live cloud cover from the GOES-East satellite (NOAA's ABI Cloud
+Cover Layers product, a new scan every 5 minutes, day and night), on a 0.1° grid covering the same circle.
+
+```json
+"sat": { "t": 1798035070, "north": 42.4, "west": -75.9, "step": 0.1, "nx": 44, "ny": 34,
+         "bands_ft": [0, 5000, 10000, 18000, 24000], "cover": "AAAA...", "attribution": "NOAA GOES-East ABI Cloud Cover Layers" }
+```
+
+| Field | Meaning |
+|---|---|
+| `t` | When the scan started, in seconds since 1970 |
+| `north`, `west` | The northern and western edges of the first cell, in degrees |
+| `step`, `nx`, `ny` | Cell size in degrees, and how many cells across and down |
+| `bands_ft` | The bottom of each height band, in feet above **sea level**. The last band goes to the top of the sky |
+| `cover` | Base64 of `nx` × `ny` bytes for each band, band by band, rows north to south and west to east: the percent of the sky covered by cloud in that band, 0 to 100. 255 means no reading |
+
+- It comes from cloud tops seen from above, so it says which band cloud is in but not where its base is. Airport reports give bases.
+- Cells the satellite can't see well (far west, low sun angles for some cloud types) are 255.
+
 ## 3D weather radar
 
 `/v2/storms/{lat}/{lon}/{nm}` returns the newest scan of the National Weather Service's MRMS radar mosaic as a block of cells. `nm` is rounded

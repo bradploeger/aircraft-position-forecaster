@@ -97,6 +97,30 @@ paths:
       responses:
         "200": { description: Same format as the area endpoint, content: { application/octet-stream: { schema: { type: string, format: binary } } } }
         "503": { description: Radar unavailable or still loading }
+  /v2/clouds/us:
+    get:
+      operationId: getClouds3dUs
+      summary: "3D clouds, rain and snow for the whole lower 48: MSCLO (binary; see the API guide)"
+      description: >-
+        GOES-East/West cloud layers, airport cloud bases and MRMS radar on a 0.1 degree grid with 0.5 km layers, rebuilt every 5 minutes.
+        A 4-byte little-endian header length, a JSON header, then two planes of one byte per cell (west to east, north to south, bottom to top):
+        cloud percent (255 = no data), then dBZ (0 = no echo).
+      responses:
+        "200": { description: Header length, JSON header and two planes, content: { application/octet-stream: { schema: { type: string, format: binary } } } }
+        "503": { description: "Satellite data unavailable, or the first picture is being built (loading is true: ask again in a few seconds)" }
+  /v2/clouds/3d/{lat}/{lon}/{nm}:
+    get:
+      operationId: getClouds3d
+      summary: 3D clouds, rain and snow around a point (binary; same format as /v2/clouds/us)
+      parameters:
+        - {$ref: '#/components/parameters/lat'}
+        - {$ref: '#/components/parameters/lon'}
+        - { name: nm, in: path, required: true, description: Rounded up to 30, 60, 100 or 150, schema: { type: number } }
+      responses:
+        "200": { description: Header length, JSON header and two planes, content: { application/octet-stream: { schema: { type: string, format: binary } } } }
+        "400": {$ref: '#/components/responses/Error'}
+        "404": { description: Outside the picture (lower 48) }
+        "503": { description: "Satellite data unavailable, or the first picture is being built" }
   /v2/clouds/{lat}/{lon}/{nm}:
     get:
       operationId: getClouds

@@ -140,6 +140,7 @@ class Scan:
 class SatClouds:
     def __init__(self, get=_get):
         self._get, self.scan, self.key, self.error = get, None, None, None
+        self.data = None             # the newest file as downloaded, which cloud3d.py reuses instead of downloading it again
 
     def current(self):
         s = self.scan
@@ -151,7 +152,8 @@ class SatClouds:
             raise ValueError("no scans in the last two hours")
         if key == self.key:
             return False
-        self.scan, self.key = Scan(decode(self._get(f"{BUCKET}/{key}")), scan_time(key)), key
+        data = self._get(f"{BUCKET}/{key}")
+        self.scan, self.key, self.data = Scan(decode(data), scan_time(key)), key, data
         return True
 
     def run(self):

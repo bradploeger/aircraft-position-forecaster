@@ -13,7 +13,8 @@ curl --compressed "https://ads-b.arkturis.com/v2/point/40.7/-73.9/25"
 > aircraft, or anything where a mistake could hurt someone.
 
 **Contents:** [Quick start](#quick-start) · [How it works](#how-it-works) · [Endpoints](#endpoints) · [Parameters](#parameters) ·
-[Aircraft fields](#aircraft-fields) · [Forecast paths](#forecast-paths) · [Cloud reports](#cloud-reports) · [Errors](#errors) ·
+[Aircraft fields](#aircraft-fields) · [Forecast paths](#forecast-paths) · [Cloud reports](#cloud-reports) · [3D weather radar](#3d-weather-radar) ·
+[3D clouds](#3d-clouds) · [Errors](#errors) ·
 [Limits and good manners](#limits-and-good-manners) · [Privacy](#privacy) · [Data terms](#data-terms) · [Run your own](#run-your-own)
 
 There is also a machine-readable description, [openapi.yaml](openapi.yaml), for generating clients.
@@ -76,6 +77,8 @@ All are `GET` and return JSON. A trailing slash is allowed.
 | `/v2/clouds/{lat}/{lon}/{nm}` | Airport cloud reports within `nm` (up to 100) of a point. See [Cloud reports](#cloud-reports) |
 | `/v2/storms/{lat}/{lon}/{nm}` | 3D weather radar around a point. See [3D weather radar](#3d-weather-radar) |
 | `/v2/storms/us` | The same for the whole lower 48, in coarser cells |
+| `/v2/clouds/us` | 3D clouds, rain and snow for the whole lower 48. See [3D clouds](#3d-clouds) |
+| `/v2/clouds/3d/{lat}/{lon}/{nm}` | The same around a point |
 | `/health` | Whether the feed is fresh, and how many aircraft it holds |
 
 - Latitude and longitude are decimal degrees; west and south are negative. Write them as plain numbers (`40.7`, not `4.07e1`).
@@ -235,6 +238,49 @@ The answer is binary: a 4-byte little-endian length, a JSON header of that lengt
 The server downloads radar only while someone is asking for it. The first request usually gets `503` with `"loading": true`; ask again every few
 seconds. A `503` without `loading` means radar is unavailable, and a `404` means the point is outside the mosaic.
 
+## 3D clouds
+
+*Have you consulted MSCLO?* MSCLO (Mesoscale Satellite Cloud Layer Observations) is a 3D picture of the clouds, rain and snow over the
+lower 48, rebuilt every 5 minutes from three live sources:
+
+- **GOES-East and GOES-West satellites** ([ABI Cloud Cover Layers](https://www.star.nesdis.noaa.gov/goesr/product_cp_cloudlayers.php)):
+  how much of each cell is cloudy between the surface and 5,000 ft, 5,000-10,000, 10,000-18,000, 18,000-24,000 and above 24,000 ft above
+  sea level, day and night, plus how high the cloud tops are. The two satellites are blended, each counted by how straight down it looks,
+  so the West is seen by GOES-West and the East by GOES-East. Each band is placed over the ground under it: a cloud 9 km up over Seattle
+  appears about 25 km out of place from GOES-East, and that shift (parallax) is removed.
+- **Airport reports** ([Cloud reports](#cloud-reports)): satellites see the tops of clouds, not their bases. Within about 60 km of an
+  airport, the air below its lowest reported base is cleared, as high as the station can see (12,000 ft above automated stations), and
+  each reported layer is drawn from its base even where a higher deck hides it from space. Nearer airports count more.
+- **Radar** ([3D weather radar](#3d-weather-radar)): the rain and snow inside the cloud and falling out of it.
+
+`/v2/clouds/us` returns the whole grid (about 1 MB compressed). `/v2/clouds/3d/{lat}/{lon}/{nm}` returns the cells around a point; `nm` is
+rounded up to 30, 60, 100 or 150. Both work when the traffic feed is down.
+
+The answer is binary, laid out like the radar's: a 4-byte little-endian length, a JSON header of that length, then **two planes** of one byte
+per cell, each running west to east, then north to south, then bottom to top:
+
+1. `cloud`: cloud fraction in percent, 0 to 100. 255 means no satellite data.
+2. `dbz`: radar reflectivity in dBZ. 0 means no echo or no radar coverage.
+
+| Header field | Meaning |
+|---|---|
+| `nx`, `ny`, `nz` | Cells in each direction. The grid is the same as `/v2/storms/us`'s |
+| `north`, `west` | Centre of the first cell, in degrees |
+| `step` | Cell size in degrees: 0.1 |
+| `z0`, `dz` | Height of the lowest layer (0.5 km) and the spacing (0.5 km), above sea level. A cell reaches `dz/2` below and above its height; the lowest reaches down to sea level |
+| `planes`, `no_data` | `["cloud", "dbz"]`, and the cloud value for no data (255) |
+| `time` | When the oldest of the satellite pictures used was taken (UTC). Pictures older than 20 minutes aren't served |
+| `satellites` | The time of each satellite's picture |
+| `radar_time` | When the radar scan was made, or `null` if the radar was left out |
+| `airports` | How many airport reports shaped the picture |
+| `max_dbz`, `attribution` | The strongest echo, and the data credit to show |
+
+Cloud below the ground (in the mountains, the lowest band can be under the surface) isn't removed: draw terrain over it. The satellite bands
+are coarse (10 km, and a whole band's height), so treat the picture as a sketch of where cloud probably is, not an observation of each cell.
+
+Like the radar, the server builds the picture only while someone is asking for it. The first request usually gets `503` with `"loading": true`;
+ask again every few seconds. The server is moving to `https://msclo.arkturis.com`; until that name is live, use the base URL above.
+
 ## Errors
 
 Errors are JSON with a `msg`, except the rate limit, which is answered by the web server in front with its own HTML page.
@@ -283,6 +329,8 @@ The code is all in this repository, so you can check. It follows [this manifesto
 | ADS-B positions: [adsb.lol](https://adsb.lol) | [Open Database License (ODbL) 1.0](https://opendatacommons.org/licenses/odbl/1-0/) |
 | Flight plans, routes and radar positions: FAA SWIM | May be shared in derived form. Don't present it as FAA data or use it for operations that affect the National Airspace System, and respect the LADD list |
 | Cloud reports: NOAA/National Weather Service | U.S. public domain. Credit is appreciated, and don't suggest NWS endorses you |
+| Satellite clouds: NOAA GOES-East and GOES-West, via NOAA Open Data on AWS | U.S. public domain. Credit NOAA, and don't suggest NOAA endorses you |
+| Radar: NOAA/NWS MRMS, via NOAA Open Data on AWS | U.S. public domain, as above |
 
 What the ODbL asks of you, in short (the license itself is what counts):
 

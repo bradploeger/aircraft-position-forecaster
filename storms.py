@@ -110,17 +110,34 @@ class Scan:
         self.time = datetime.strptime(stamp, "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc)
         self.levels = []
         us = {}
+        self.us_levels = {}                                  # km -> the whole country at 0.1 degree, every level (cloud volume)
         with ThreadPoolExecutor(3) as ex:                    # downloads overlap; decoding stays one level at a time
             jobs = OrderedDict((k, ex.submit(load, f"{BUCKET}/{_prefix(k, stamp)}.grib2.gz")) for k in LEVELS)
             for k in LEVELS:
                 a, self.north, self.west, self.step = decode(jobs.pop(k).result())
                 self.shape = a.shape
                 self.levels.append(tiles(a))
+                h, w = (n // US_CELLS for n in a.shape)
+                self.us_levels[k] = a[:h * US_CELLS, :w * US_CELLS].reshape(h, US_CELLS, w, US_CELLS).max(axis=(1, 3))
                 if k == int(k):
-                    h, w = (n // US_CELLS for n in a.shape)
-                    us[k] = a[:h * US_CELLS, :w * US_CELLS].reshape(h, US_CELLS, w, US_CELLS).max(axis=(1, 3))
+                    us[k] = self.us_levels[k]
         mid = (US_CELLS - 1) / 2 * self.step
         self.us = gzip.compress(self._pack(np.stack([us[k] for k in sorted(us)]), self.north - mid, self.west + mid, self.step * US_CELLS, 1.0, 1.0), 5)
+
+    def us_volume(self, z0, dz, nz):
+        """(nz, ny, nx) dBZ on the 0.1-degree grid at heights z0, z0 + dz, ... km; levels the mosaic skips are averaged
+        from the nearest ones above and below, and nothing is made up above its top."""
+        ks = sorted(self.us_levels)
+        first = self.us_levels[ks[0]]
+        out = np.zeros((nz,) + first.shape, np.uint8)
+        for n in range(nz):
+            z = z0 + n * dz
+            if z in self.us_levels:
+                out[n] = self.us_levels[z]
+            elif ks[0] < z < ks[-1]:
+                lo, hi = max(k for k in ks if k < z), min(k for k in ks if k > z)
+                out[n] = (self.us_levels[lo].astype(np.uint16) + self.us_levels[hi]) // 2
+        return out
 
     def _pack(self, vol, north, west, step, z0, dz):
         full = np.nonzero(vol.any(axis=(1, 2)))[0]

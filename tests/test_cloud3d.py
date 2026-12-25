@@ -270,6 +270,32 @@ class Format(unittest.TestCase):
             cloud3d.unpack(gzip.decompress(self.make().us)[:-1])
 
 
+class SharedDownload(unittest.TestCase):
+    def test_reuses_satclouds_file(self):
+        key = "ABI-L2-CCLC/2026/359/18/OR_ABI-L2-CCLC-M6_G19_s20263591836174_e1_c1.nc"
+        listing = f"<ListBucketResult><Key>{key}</Key></ListBucketResult>".encode()
+        fetched = []
+
+        def load(url):
+            if "list-type" in url:
+                return listing
+            fetched.append(url)
+            return fake_file()
+
+        class Sat:
+            pass
+        sat = Sat()
+        sat.key, sat.data = key, fake_file()
+        c = cloud3d.Cloud3D(load=load, sat=sat)
+        f = c._fetch("east", "noaa-goes19", "ABI-L2-CCLC", goes.decode_ccl)
+        self.assertEqual(fetched, [])                      # satclouds already had it
+        self.assertEqual(f.proj, EAST)
+        sat.key = "something older"
+        c._keys.clear()
+        c._fetch("east", "noaa-goes19", "ABI-L2-CCLC", goes.decode_ccl)
+        self.assertEqual(len(fetched), 1)                  # not the same file: downloaded
+
+
 class Endpoint(unittest.TestCase):
     """The HTTP routes, with a built volume and no network."""
 

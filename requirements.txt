@@ -1,7 +1,7 @@
 numpy
 # 3D weather radar (storms.py); without it, everything else still works:
 pillow
-# 3D clouds (cloud3d.py, goes.py); without it, everything else still works:
+# GOES satellite clouds (satclouds.py, goes.py, cloud3d.py); without it, everything else still works:
 h5py
 # Optional, faster JSON for the state files (falls back to the standard library):
 orjson

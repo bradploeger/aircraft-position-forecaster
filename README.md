@@ -11,8 +11,9 @@ through `https://ads-b.arkturis.com`.
 | `circles.py` | The 21 query circles, the 19 hub terminal areas, and the demand file shared by the other two |
 | `feed_server.py` | HTTP API over `feed.npz`, in the adsb.lol v2 format (`/v2/point/...`, `/v2/box/...`, `/v2/all`, `/v2/hex/...`, `/health`; `?path=1`, `?lead=`) |
 | `clouds.py` | Airport cloud reports from the National Weather Service, for SkyTag's "above clouds" check. Run it on its own to test the download |
+| `satclouds.py` | Live cloud cover by height band from the GOES-East satellite, added to the cloud reports. Needs h5py. Run it on its own to test the download |
 | `storms.py` | 3D weather radar from the National Weather Service's MRMS mosaic, for the website's 3D views. Run it on its own to test the download |
-| `goes.py` | GOES-East and GOES-West cloud layers: download, decoding, fixed-grid reprojection with parallax removed, and merging |
+| `goes.py` | GOES-East and GOES-West cloud layers: download, decoding, fixed-grid reprojection with parallax removed, and merging, for `cloud3d.py` (`satclouds.py` stays GOES-East only, as served in `/v2/clouds`) |
 | `cloud3d.py` | MSCLO, the 3D clouds, rain and snow at `/v2/clouds/us`: satellite cloud layers, airport cloud bases and MRMS radar in one volume. Run it on its own to build one |
 | `deploy/` | systemd units, the nginx location block, and a WireGuard script for an adsb.lol feeder (below) |
 
@@ -91,7 +92,7 @@ loading. It needs Pillow (`venv/bin/pip install -r requirements.txt`); `--no-sto
 
 `/v2/clouds/us` and `/v2/clouds/3d/...` (Mesoscale Satellite Cloud Layer Observations) work like the radar: nothing is downloaded until someone
 asks, then the newest GOES-East and GOES-West cloud layers and cloud tops (about 1.4 MB every 5 minutes) are merged with the airport reports
-and the radar, until 10 minutes after the last request. Building one takes a few seconds. It needs h5py; `--no-cloud3d` turns it off.
+and the radar, until 10 minutes after the last request. Building one takes a few seconds. When `satclouds.py` already has the newest GOES-East file, that copy is used instead of a second download. It needs h5py; `--no-cloud3d` turns it off.
 `deploy/nginx-msclo.conf` serves it under its own name, msclo.arkturis.com. Tests: `python3 -m unittest discover tests`.
 
 ## Privacy

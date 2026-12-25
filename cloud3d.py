@@ -173,8 +173,9 @@ def _iso(t):
 
 
 class Cloud3D:
-    def __init__(self, clouds=None, storms=None, grid=None, load=goes._get):
+    def __init__(self, clouds=None, storms=None, grid=None, load=goes._get, sat=None):
         self.clouds, self.storms, self.grid, self._load = clouds, storms, grid or goes.Grid(), load
+        self.sat = sat                      # satclouds.SatClouds, if it runs: its GOES-East file is used rather than fetched twice
         self.volume = None
         self.error = False
         self._keys = {}                     # what was last downloaded, per satellite and product
@@ -207,7 +208,9 @@ class Cloud3D:
         """The newest file of a product from one satellite, decoded; the last one again if nothing is newer."""
         key = goes.latest(bucket, product, load=self._load)
         if self._keys.get((side, product)) != key:
-            self._views[side, product] = decode(self._load(f"https://{bucket}.s3.amazonaws.com/{key}"))
+            sat = self.sat
+            data = sat.data if sat is not None and sat.data is not None and sat.key == key else None    # same file satclouds.py already has
+            self._views[side, product] = decode(data if data is not None else self._load(f"https://{bucket}.s3.amazonaws.com/{key}"))
             self._keys[side, product] = key
         return self._views[side, product]
 

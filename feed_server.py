@@ -23,7 +23,8 @@ Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
   /v2/clouds/{lat}/{lon}/{nm}           airport cloud reports within nm (max 100) of a point, from the National Weather
                                         Service: {"stations": [{id, lat, lon, elev_ft, t, layers: [[cover, ft above
                                         the airport], ...], vis_sm}]}; no layers = clear.
-                                        vis_sm = visibility in statute miles, 10 = 10 or more. Still answers when traffic is down
+                                        vis_sm = visibility in statute miles, 10 = 10 or more. Still answers when traffic is down.
+                                        Adds "sat": live cloud cover by height band from GOES-East (see satclouds.py)
   /v2/storms/{lat}/{lon}/{nm}           3D weather radar around a point (max 150 nm), binary: see storms.py. 503 with
                                         {"loading": true} while the first scan downloads (about 20 s); ask again then
   /v2/storms/us                         the same for the whole lower 48, coarser (0.1 degree cells)
@@ -66,6 +67,7 @@ import numpy as np
 
 from circles import circle_for, DemandRecorder
 from clouds import Clouds, MAX_RADIUS_NM as CLOUDS_MAX_NM
+from satclouds import SatClouds, h5py
 try:
     from storms import Storms
 except ImportError:             # Pillow isn't installed: everything else still works
@@ -333,6 +335,7 @@ class Handler(BaseHTTPRequestHandler):
     feed: Feed = None
     demand: DemandRecorder = None
     clouds: Clouds = None
+    sat: SatClouds = None
     storms = None
     cloud3d = None
     auth: dict = {}                         # version -> secret; empty = count every request as demand
@@ -420,8 +423,13 @@ class Handler(BaseHTTPRequestHandler):
             if self.clouds is None or not self.clouds.loaded:
                 return self._send(503, {"msg": "no cloud reports yet"}, max_age=0)
             # Rounded like every other location, and not counted as demand
-            near = self.clouds.near(round_coord(lat), round_coord(lon), min(r, CLOUDS_MAX_NM) + ROUND_PAD_NM)
-            return self._send(200, {"stations": near, "now": int(time.time()), "attribution": "NOAA/NWS Aviation Weather Center"}, max_age=60)
+            lat, lon, r = round_coord(lat), round_coord(lon), min(r, CLOUDS_MAX_NM) + ROUND_PAD_NM
+            doc = {"stations": self.clouds.near(lat, lon, r), "now": int(time.time()), "attribution": "NOAA/NWS Aviation Weather Center"}
+            scan = self.sat.current() if self.sat else None
+            sat = scan.area(lat, lon, r) if scan else None
+            if sat:
+                doc["sat"] = sat
+            return self._send(200, doc, max_age=60)
         if kind == "cloud3d":
             lat, lon, r = (float(x) for x in m.groups() or (0, 0, 1))
             if not (-90 <= lat <= 90 and -180 <= lon <= 180) or r <= 0:
@@ -522,6 +530,7 @@ def main():
                     help="where to write the demand file for adsb_forecaster.py (default: demand.json beside the "
                          "feed file; empty string = don't record demand)")
     ap.add_argument("--no-clouds", dest="clouds", action="store_false", help="don't fetch airport cloud reports")
+    ap.add_argument("--no-sat", dest="sat", action="store_false", help="don't add GOES satellite cloud cover to cloud reports")
     ap.add_argument("--no-storms", dest="storms", action="store_false", help="don't serve 3D weather radar")
     ap.add_argument("--no-cloud3d", dest="cloud3d", action="store_false", help="don't serve 3D clouds (/v2/clouds/us)")
     args = ap.parse_args()
@@ -540,12 +549,16 @@ def main():
         threading.Thread(target=_flush_loop, args=(Handler.demand,), daemon=True).start()
     if args.clouds:
         Handler.clouds = Clouds().start()
+        if args.sat and h5py:
+            Handler.sat = SatClouds().start()
+        elif args.sat:
+            logging.warning("satellite clouds: off, because h5py isn't installed (pip install -r requirements.txt)")
     if args.storms and Storms:
         Handler.storms = Storms().start()
     elif args.storms:
         logging.warning("storms: off, because Pillow isn't installed (pip install -r requirements.txt)")
     if args.cloud3d and Cloud3D:
-        Handler.cloud3d = Cloud3D(Handler.clouds, Handler.storms).start()
+        Handler.cloud3d = Cloud3D(Handler.clouds, Handler.storms, sat=Handler.sat).start()
     elif args.cloud3d:
         logging.warning("cloud3d: off, because h5py isn't installed (pip install -r requirements.txt)")
     srv = ThreadingHTTPServer((args.host, args.port), Handler)

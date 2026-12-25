@@ -56,6 +56,49 @@ def latest(now=None):
     raise ValueError("no recent scan")
 
 
+def stamp_at(when, load=_get):
+    """Time stamp of the last complete scan made no later than `when`, for building past pictures."""
+    for back in (0, 1):
+        hour = (when - timedelta(hours=back)).strftime("%Y%m%d-%H")
+        found = [s for s in re.findall(r"_(\d{8}-\d{6})\.grib2\.gz</Key>", load(f"{BUCKET}/?list-type=2&prefix={_prefix(LEVELS[-1], hour)}").decode())
+                 if datetime.strptime(s, "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc) <= when]
+        if found:
+            return max(found)
+    raise ValueError(f"no scan before {when:%H:%M}")
+
+
+def pooled_volume(us_levels, z0, dz, nz):
+    """(nz, ny, nx) dBZ at heights z0, z0 + dz, ... km from {km: 0.1-degree level}; levels the mosaic skips are averaged
+    from the nearest ones above and below, and nothing is made up above its top."""
+    ks = sorted(us_levels)
+    first = us_levels[ks[0]]
+    out = np.zeros((nz,) + first.shape, np.uint8)
+    for n in range(nz):
+        z = z0 + n * dz
+        if z in us_levels:
+            out[n] = us_levels[z]
+        elif ks[0] < z < ks[-1]:
+            lo, hi = max(k for k in ks if k < z), min(k for k in ks if k > z)
+            out[n] = (us_levels[lo].astype(np.uint16) + us_levels[hi]) // 2
+    return out
+
+
+def pooled_at(stamp, top_km, load=_get):
+    """(time, {km: level max-pooled to 0.1 degree}, north, west, step of the pooled grid) for one past scan, downloading
+    only the levels up to top_km (and the one above it, for averaging). Used to fill in MSCLO's loop."""
+    want = [k for k in LEVELS if k <= top_km] + [k for k in LEVELS if k > top_km][:1]
+    levels = {}
+    with ThreadPoolExecutor(3) as ex:
+        jobs = OrderedDict((k, ex.submit(load, f"{BUCKET}/{_prefix(k, stamp)}.grib2.gz")) for k in want)
+        for k in want:
+            a, north, west, step = decode(jobs.pop(k).result())
+            h, w = (n // US_CELLS for n in a.shape)
+            levels[k] = a[:h * US_CELLS, :w * US_CELLS].reshape(h, US_CELLS, w, US_CELLS).max(axis=(1, 3))
+    mid = (US_CELLS - 1) / 2 * step
+    t = datetime.strptime(stamp, "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc)
+    return t, levels, north - mid, west + mid, step * US_CELLS
+
+
 def decode(data):
     """One MRMS GRIB2 file -> (dBZ as uint8 rows from north to south, north, west, step in degrees)."""
     with gzip.GzipFile(fileobj=io.BytesIO(data)) as z:
@@ -125,19 +168,8 @@ class Scan:
         self.us = gzip.compress(self._pack(np.stack([us[k] for k in sorted(us)]), self.north - mid, self.west + mid, self.step * US_CELLS, 1.0, 1.0), 5)
 
     def us_volume(self, z0, dz, nz):
-        """(nz, ny, nx) dBZ on the 0.1-degree grid at heights z0, z0 + dz, ... km; levels the mosaic skips are averaged
-        from the nearest ones above and below, and nothing is made up above its top."""
-        ks = sorted(self.us_levels)
-        first = self.us_levels[ks[0]]
-        out = np.zeros((nz,) + first.shape, np.uint8)
-        for n in range(nz):
-            z = z0 + n * dz
-            if z in self.us_levels:
-                out[n] = self.us_levels[z]
-            elif ks[0] < z < ks[-1]:
-                lo, hi = max(k for k in ks if k < z), min(k for k in ks if k > z)
-                out[n] = (self.us_levels[lo].astype(np.uint16) + self.us_levels[hi]) // 2
-        return out
+        """(nz, ny, nx) dBZ on the 0.1-degree grid at heights z0, z0 + dz, ... km (see pooled_volume)."""
+        return pooled_volume(self.us_levels, z0, dz, nz)
 
     def _pack(self, vol, north, west, step, z0, dz):
         full = np.nonzero(vol.any(axis=(1, 2)))[0]
@@ -183,7 +215,8 @@ class Scan:
 
 
 class Storms:
-    def __init__(self):
+    def __init__(self, publisher=None):
+        self.pub = publisher                # publish.Publisher: each new national scan is published to object storage
         self.scan = None
         self.error = False
         self._wanted = 0.0
@@ -227,6 +260,8 @@ class Storms:
                     t = time.time()
                     self.scan = Scan(stamp)
                     logging.info("storms: scan %s in %.0f s", stamp, time.time() - t)
+                    if self.pub:
+                        self.pub.storms(self.scan.us)
                 fails, self.error = 0, False
             except Exception as e:
                 fails, self.error = fails + 1, True

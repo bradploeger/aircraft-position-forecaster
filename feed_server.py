@@ -32,6 +32,9 @@ Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
                                         see cloud3d.py. GOES-East/West cloud layers, airport cloud bases and MRMS radar,
                                         rebuilt every 5 minutes. 503 while the first picture is being built
   /v2/clouds/3d/{lat}/{lon}/{nm}        the same around a point (max 150 nm)
+  /v2/clouds/us/frames                  the loop: the last two hours of /v2/clouds/us pictures ({"frames": [{id, time, radar}]}),
+                                        and how the weather is moving ("motion"), for playback and a short forecast
+  /v2/clouds/us/at/{id}                 one picture from the loop (id like 20261225T1931Z), binary like /v2/clouds/us
   /health                               feed age and counts (for monitoring)
 Query parameters
   lead=SECONDS   positions this far ahead of now (0-900, default 0)
@@ -319,6 +322,8 @@ ROUTES = [
     (re.compile(rf"^/v2/box/{NUM}/{NUM}/{NUM}/{NUM}/?$"), "box"),
     (re.compile(rf"^/v2/clouds/{NUM}/{NUM}/{NUM}/?$"), "clouds"),
     (re.compile(r"^/v2/clouds/us/?$"), "cloud3d"),
+    (re.compile(r"^/v2/clouds/us/frames/?$"), "frames"),
+    (re.compile(r"^/v2/clouds/us/at/(\d{8}T\d{4}Z)/?$"), "frame"),
     (re.compile(rf"^/v2/clouds/3d/{NUM}/{NUM}/{NUM}/?$"), "cloud3d"),
     (re.compile(r"^/v2/storms/us/?$"), "storms"),
     (re.compile(rf"^/v2/storms/{NUM}/{NUM}/{NUM}/?$"), "storms"),
@@ -365,13 +370,13 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_storms(self, gz):
+    def _send_storms(self, gz, max_age=60):
         plain = "gzip" not in (self.headers.get("Accept-Encoding") or "")
         body = gzip.decompress(gz) if plain else gz
         self.send_response(200)
         self.send_header("Content-Type", "application/octet-stream")
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Cache-Control", "public, max-age=60")
+        self.send_header("Cache-Control", f"public, max-age={max_age}")
         if not plain:
             self.send_header("Content-Encoding", "gzip")
         self.send_header("Vary", "Accept-Encoding")
@@ -442,6 +447,14 @@ class Handler(BaseHTTPRequestHandler):
             # Rounded like every other location, and not counted as demand
             body = vol.us if not m.groups() else self.cloud3d.answer(vol, round_coord(lat), round_coord(lon), min(r, 150))
             return self._send_storms(body) if body else self._send(404, {"msg": "outside the cloud picture (lower 48)"})
+        if kind in ("frames", "frame"):
+            if self.cloud3d is None:
+                return self._send(503, {"msg": "3D clouds are turned off on this server"}, max_age=0)
+            if kind == "frames":
+                return self._send(200, self.cloud3d.frames_doc(), max_age=30)
+            body = self.cloud3d.frame(m.group(1))
+            # A past picture never changes, so it can be kept a long time
+            return self._send_storms(body, max_age=86400) if body else self._send(404, {"msg": "that picture isn't in the loop (it keeps two hours)"})
         if kind == "storms":
             lat, lon, r = (float(x) for x in m.groups() or (0, 0, 1))
             if not (-90 <= lat <= 90 and -180 <= lon <= 180) or r <= 0:
@@ -520,6 +533,15 @@ def _flush_loop(rec):
         rec.flush(force=True)
 
 
+def _keep_publishing(cloud3d, storms):
+    while True:
+        if cloud3d is not None:
+            cloud3d.current()               # also keeps the radar going
+        elif storms is not None:
+            storms.current()
+        time.sleep(60)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--feed", default="feed.npz", help="feed file written by adsb_forecaster.py (feed.npz, or the older "
@@ -553,12 +575,21 @@ def main():
             Handler.sat = SatClouds().start()
         elif args.sat:
             logging.warning("satellite clouds: off, because h5py isn't installed (pip install -r requirements.txt)")
+    from objstore import Store
+    from publish import Publisher
+    store = Store.from_env()
+    pub = Publisher(store).start() if store else None
+    if not pub:
+        logging.info("publish: off (no MSCLO_S3_* settings): viewers read everything from this server, and the loop is kept in memory only")
     if args.storms and Storms:
-        Handler.storms = Storms().start()
+        Handler.storms = Storms(publisher=pub).start()
     elif args.storms:
         logging.warning("storms: off, because Pillow isn't installed (pip install -r requirements.txt)")
     if args.cloud3d and Cloud3D:
-        Handler.cloud3d = Cloud3D(Handler.clouds, Handler.storms, sat=Handler.sat).start()
+        Handler.cloud3d = Cloud3D(Handler.clouds, Handler.storms, sat=Handler.sat, publisher=pub).start()
+    if pub:
+        # Viewers read the national pictures from the bucket, so they never ask this server: keep building them anyway
+        threading.Thread(target=_keep_publishing, args=(Handler.cloud3d, Handler.storms), daemon=True).start()
     elif args.cloud3d:
         logging.warning("cloud3d: off, because h5py isn't installed (pip install -r requirements.txt)")
     srv = ThreadingHTTPServer((args.host, args.port), Handler)

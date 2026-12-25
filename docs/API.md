@@ -79,6 +79,8 @@ All are `GET` and return JSON. A trailing slash is allowed.
 | `/v2/storms/us` | The same for the whole lower 48, in coarser cells |
 | `/v2/clouds/us` | 3D clouds, rain and snow for the whole lower 48. See [3D clouds](#3d-clouds) |
 | `/v2/clouds/3d/{lat}/{lon}/{nm}` | The same around a point |
+| `/v2/clouds/us/frames` | The last two hours of national cloud pictures, and how the weather is moving. See [The loop](#the-loop) |
+| `/v2/clouds/us/at/{id}` | One of those pictures |
 | `/health` | Whether the feed is fresh, and how many aircraft it holds |
 
 - Latitude and longitude are decimal degrees; west and south are negative. Write them as plain numbers (`40.7`, not `4.07e1`).
@@ -280,6 +282,47 @@ are coarse (10 km, and a whole band's height), so treat the picture as a sketch 
 
 Like the radar, the server builds the picture only while someone is asking for it. The first request usually gets `503` with `"loading": true`;
 ask again every few seconds. The server is moving to `https://msclo.arkturis.com`; until that name is live, use the base URL above.
+
+An area's answer is only a piece of the national one (the cells from `north`, `west` onwards), so if you show several areas, fetch the
+national picture once and cut the areas out yourself.
+
+### The loop
+
+The server keeps the national picture from every satellite scan of the last two hours (about one every 5 minutes) and works out how the
+weather is moving from them. `/v2/clouds/us/frames` lists them:
+
+```json
+{"frames": [{"id": "20261225T1931Z", "time": "2026-12-25T19:31:17Z", "radar": true}, ...],
+ "motion": {"nx": 70, "ny": 35, "north": 54.45, "west": -129.45, "step": 1.0, "heights_km": [1.5, 5, 9], "scale": 0.5, "dx": "base64", "dy": "base64"},
+ "motion_time": "2026-12-25T21:01:17Z", "forecast_min": 60, "backfilling": 0, "now": 1798232797}
+```
+
+- `frames`: oldest first. `radar` is false for a picture built without a radar scan.
+- `/v2/clouds/us/at/{id}` returns that picture, in the same format as `/v2/clouds/us`. A picture never changes, so it's sent with
+  `Cache-Control: max-age=86400`. It's `404` once it's older than two hours.
+- `motion`: how fast the weather is moving, at three heights (low, below 3 km; middle, 3 to 7 km; high, above 7 km), on a 1° grid whose
+  first cell centre is `north`, `west`. `dx` and `dy` are base64 signed bytes, laid out height, then north to south, then west to east;
+  multiply by `scale` for 0.1° cells an hour, eastward (`dx`) and southward (`dy`). Where there's no weather to follow, the speed is
+  borrowed from nearby. `null` until two pictures 4 or more minutes apart exist.
+- To show a moment between two pictures, move each along the motion to that moment and blend them. To look ahead, move the newest
+  picture forward (`forecast_min` is how far ahead it's sensible to go): storms that grow, fade or turn won't show it.
+- `backfilling`: past pictures the server is still building from NOAA's archives, after a restart.
+
+### Reading it from object storage
+
+When the server has object storage set up, it also publishes its national pictures to a public bucket, and you can read them from there
+without asking the server at all:
+
+| Object | Same as | Cache-Control |
+|---|---|---|
+| `msclo/storms-us.bin.gz` | `/v2/storms/us` | `max-age=60` |
+| `msclo/clouds-us.bin.gz` | `/v2/clouds/us` | `max-age=60` |
+| `msclo/frames.json` | `/v2/clouds/us/frames` | `max-age=30` |
+| `msclo/frames/{id}.bin.gz` | `/v2/clouds/us/at/{id}` | `max-age=86400, immutable` |
+
+Arkturis's bucket is `https://arkturis-msclo.us-east-1.linodeobjects.com/`. The objects are stored gzipped with `Content-Encoding: gzip`, so
+browsers unpack them on their own; other clients may get the gzipped bytes. Web pages on any site can read them (CORS). Check `time` in the
+header (or `now` in `frames.json`): if the server stops publishing, the files stay where they are, getting older.
 
 ## Errors
 

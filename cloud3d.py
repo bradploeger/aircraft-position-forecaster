@@ -11,7 +11,7 @@ A 3D picture of the clouds and the rain and snow over the lower 48, rebuilt ever
 
 Like the radar, nothing is downloaded until someone asks, and downloads stop again WATCH_S after the last request.
 
-The loop: every picture is also kept for HISTORY_S (about 1 MB each), so viewers can play the last two hours, and
+The loop: every picture is also kept for HISTORY_S (about 1 MB each), so viewers can play the last eight hours, and
 motion.py works out from them how the weather is moving, which viewers use to move smoothly between pictures and
 to run them up to an hour ahead. When someone comes back after a quiet spell, the missing pictures are built from
 NOAA's archives (the satellites' and the radar's files stay online), with the airport reports of the moment.
@@ -47,7 +47,8 @@ CEILOMETER_FT = 12000               # automated stations see cloud bases up to 1
 LAYER_KM = 0.5                      # a reported layer is drawn at least this thick
 RADII = (30, 60, 100, 150)          # nm, as for storms
 CACHE_MAX = 24
-HISTORY_S = 2 * 3600                # pictures kept for the loop
+HISTORY_S = 8 * 3600                # pictures kept for the loop: about 96, 1 MB each
+FIELDS_S = 3600                     # motion.py's inputs are kept this long (motion only compares recent pictures); older ones are rebuilt if needed
 FRAME_GAP_S = 150                   # a past picture is built where the loop has a gap wider than this (they come every 5 minutes)
 MOTION_SPAN_S = (9 * 60, 31 * 60)   # motion is measured between the newest picture and one this much older (15 minutes is best)
 FORECAST_MIN = 60                   # how far ahead viewers may run the motion
@@ -191,17 +192,30 @@ def frame_id(t):
 
 
 class Frame:
-    """One picture in the loop: its national answer, and what motion.py needs from it."""
+    """One picture in the loop: its national answer, and what motion.py needs from it (worked out when first asked for,
+    and let go once the picture is older than FIELDS_S, so eight hours of pictures stay small)."""
 
     def __init__(self, volume: Volume = None, us: bytes = None):
-        if volume is None:                  # from a saved answer
-            head, cloud, dbz = unpack(gzip.decompress(us))
+        self._fields = None
+        if volume is None:                  # from a saved answer: only the header is read now
+            body = gzip.decompress(us)
+            n = struct.unpack("<I", body[:4])[0]
+            head = json.loads(body[4:4 + n])
             self.time = datetime.fromisoformat(head["time"].replace("Z", "+00:00"))
             self.us, self.radar = us, head.get("radar_time") is not None
         else:
             self.time, self.us, self.radar = volume.time, volume.us, volume.meta.get("radar_time") is not None
-            cloud, dbz = volume.cloud, volume.dbz
-        self.fields = motion.fields(cloud, dbz, Z0, DZ)
+            self._fields = motion.fields(volume.cloud, volume.dbz, Z0, DZ)
+
+    @property
+    def fields(self):
+        if self._fields is None:
+            _, cloud, dbz = unpack(gzip.decompress(self.us))
+            self._fields = motion.fields(cloud, dbz, Z0, DZ)
+        return self._fields
+
+    def forget_fields(self):
+        self._fields = None
 
 
 class Cloud3D:
@@ -254,6 +268,9 @@ class Cloud3D:
             self.frames[key] = f
             self.frames = OrderedDict(sorted(self.frames.items(), key=lambda kv: kv[1].time))
             cutoff = time.time() - HISTORY_S
+            for v in self.frames.values():
+                if v.time.timestamp() < time.time() - FIELDS_S:
+                    v.forget_fields()
             for k in [k for k, v in self.frames.items() if v.time.timestamp() < cutoff]:
                 del self.frames[k]
                 if self.pub:
@@ -272,7 +289,7 @@ class Cloud3D:
         new = frames[-1]
         older = [f for f in frames[:-1] if MOTION_SPAN_S[0] <= (new.time - f.time).total_seconds() <= MOTION_SPAN_S[1]]
         if not older:
-            older = [f for f in frames[:-1] if (new.time - f.time).total_seconds() >= 240]
+            older = [f for f in frames[:-1] if 240 <= (new.time - f.time).total_seconds() <= FIELDS_S]   # hours apart says nothing about motion
         if not older:
             return
         old = min(older, key=lambda f: abs((new.time - f.time).total_seconds() - 15 * 60))

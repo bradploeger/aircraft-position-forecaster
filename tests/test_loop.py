@@ -109,16 +109,33 @@ class Loop(unittest.TestCase):
     def tearDown(self):
         cloud3d.time.time = self.real_time
 
-    def test_keeps_two_hours_in_order(self):
+    def test_keeps_eight_hours_in_order(self):
+        self.assertEqual(cloud3d.HISTORY_S, 8 * 3600)
         c = cloud3d.Cloud3D(grid=GRID)
         for m in (20, 0, 10, 25):
             c.add(volume(m))
         self.assertEqual(list(c.frames), ["20261225T1800Z", "20261225T1810Z", "20261225T1820Z", "20261225T1825Z"])
-        self.now += 2 * 3600 - 15 * 60                         # 20:15: 18:00 and 18:10 are past two hours
-        c.add(volume(130))
+        self.now += cloud3d.HISTORY_S - 15 * 60                # 02:15: 18:00 and 18:10 are past eight hours
+        c.add(volume(cloud3d.HISTORY_S // 60 + 10))
         self.assertEqual(list(c.frames)[0], "20261225T1820Z")
         self.assertIsNone(c.frame("20261225T1800Z"))
         self.assertIsNotNone(c.frame("20261225T1820Z"))
+
+    def test_old_pictures_let_go_of_motion_inputs(self):
+        c = cloud3d.Cloud3D(grid=GRID)
+        c.add(volume(0))
+        old = c.frames["20261225T1800Z"]
+        self.assertIsNotNone(old._fields)
+        self.now += 2 * 3600
+        c.add(volume(150))
+        self.assertIsNone(old._fields)                          # more than an hour old: let go
+        self.assertIsNotNone(c.frames["20261225T2030Z"]._fields)
+        f = old.fields                                          # and rebuilt if anything asks
+        self.assertEqual(f.shape, (3, GRID.ny, GRID.nx))
+        restored = cloud3d.Frame(us=old.us)
+        self.assertIsNone(restored._fields)                     # a restored picture reads only its header
+        self.assertEqual(restored.time, old.time)
+        np.testing.assert_array_equal(restored.fields, f)
 
     def test_same_time_replaced(self):
         c = cloud3d.Cloud3D(grid=GRID)
@@ -160,11 +177,11 @@ class Loop(unittest.TestCase):
         self.assertIsNotNone(doc["motion"])
         self.assertEqual(store.opts["msclo/frames/20261225T1800Z.bin.gz"]["cache_control"], "public, max-age=86400, immutable")
         self.assertTrue(store.opts["msclo/frames.json"]["public"])
-        store.put("msclo/frames/20261225T1500Z.bin.gz", c.frames["20261225T1800Z"].us)    # too old: cleared out
+        store.put("msclo/frames/20261225T0900Z.bin.gz", c.frames["20261225T1800Z"].us)    # too old: cleared out
         fresh = cloud3d.Cloud3D(grid=GRID, publisher=publish.Publisher(store))
         self.assertEqual(fresh.restore(), 2)
         self.assertEqual(list(fresh.frames), ["20261225T1800Z", "20261225T1815Z"])
-        self.assertNotIn("msclo/frames/20261225T1500Z.bin.gz", store.objects)
+        self.assertNotIn("msclo/frames/20261225T0900Z.bin.gz", store.objects)
         self.assertEqual(fresh.frames["20261225T1815Z"].us, c.frames["20261225T1815Z"].us)
         np.testing.assert_array_equal(fresh.frames["20261225T1815Z"].fields, c.frames["20261225T1815Z"].fields)
         self.assertIsNotNone(fresh.motion.dx)

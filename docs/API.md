@@ -79,7 +79,7 @@ All are `GET` and return JSON. A trailing slash is allowed.
 | `/v2/storms/us` | The same for the whole lower 48, in coarser cells |
 | `/v2/clouds/us` | 3D clouds, rain and snow for the whole lower 48. See [3D clouds](#3d-clouds) |
 | `/v2/clouds/3d/{lat}/{lon}/{nm}` | The same around a point |
-| `/v2/clouds/us/frames` | The last two hours of national cloud pictures, and how the weather is moving. See [The loop](#the-loop) |
+| `/v2/clouds/us/frames` | The last eight hours of national cloud pictures, and how the weather is moving. See [The loop](#the-loop) |
 | `/v2/clouds/us/at/{id}` | One of those pictures |
 | `/health` | Whether the feed is fresh, and how many aircraft it holds |
 
@@ -288,7 +288,7 @@ national picture once and cut the areas out yourself.
 
 ### The loop
 
-The server keeps the national picture from every satellite scan of the last two hours (about one every 5 minutes) and works out how the
+The server keeps the national picture from every satellite scan of the last eight hours (about one every 5 minutes, so about 96) and works out how the
 weather is moving from them. `/v2/clouds/us/frames` lists them:
 
 ```json
@@ -299,7 +299,7 @@ weather is moving from them. `/v2/clouds/us/frames` lists them:
 
 - `frames`: oldest first. `radar` is false for a picture built without a radar scan.
 - `/v2/clouds/us/at/{id}` returns that picture, in the same format as `/v2/clouds/us`. A picture never changes, so it's sent with
-  `Cache-Control: max-age=86400`. It's `404` once it's older than two hours.
+  `Cache-Control: max-age=86400`. It's `404` once it's older than eight hours.
 - `motion`: how fast the weather is moving, at three heights (low, below 3 km; middle, 3 to 7 km; high, above 7 km), on a 1° grid whose
   first cell centre is `north`, `west`. `dx` and `dy` are base64 signed bytes, laid out height, then north to south, then west to east;
   multiply by `scale` for 0.1° cells an hour, eastward (`dx`) and southward (`dy`). Where there's no weather to follow, the speed is

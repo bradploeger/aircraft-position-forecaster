@@ -32,7 +32,7 @@ Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
                                         see cloud3d.py. GOES-East/West cloud layers, airport cloud bases and MRMS radar,
                                         rebuilt every 5 minutes. 503 while the first picture is being built
   /v2/clouds/3d/{lat}/{lon}/{nm}        the same around a point (max 150 nm)
-  /v2/clouds/us/frames                  the loop: the last two hours of /v2/clouds/us pictures ({"frames": [{id, time, radar}]}),
+  /v2/clouds/us/frames                  the loop: the last eight hours of /v2/clouds/us pictures ({"frames": [{id, time, radar}]}),
                                         and how the weather is moving ("motion"), for playback and a short forecast
   /v2/clouds/us/at/{id}                 one picture from the loop (id like 20261225T1931Z), binary like /v2/clouds/us
   /health                               feed age and counts (for monitoring)
@@ -454,7 +454,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, self.cloud3d.frames_doc(), max_age=30)
             body = self.cloud3d.frame(m.group(1))
             # A past picture never changes, so it can be kept a long time
-            return self._send_storms(body, max_age=86400) if body else self._send(404, {"msg": "that picture isn't in the loop (it keeps two hours)"})
+            return self._send_storms(body, max_age=86400) if body else self._send(404, {"msg": "that picture isn't in the loop (it keeps eight hours)"})
         if kind == "storms":
             lat, lon, r = (float(x) for x in m.groups() or (0, 0, 1))
             if not (-90 <= lat <= 90 and -180 <= lon <= 180) or r <= 0:

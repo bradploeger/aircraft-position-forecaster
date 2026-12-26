@@ -24,6 +24,7 @@ Files
                       listed aircraft an hourly search of the FAA side found (always 0). No aircraft are named.
   ladd_stats.json     how many different aircraft were dropped from the FAA data in the last 24 hours: one number. Which
                       ones they were is only ever in Bloom filters in memory (DropCounter), so it starts over after a restart.
+                      Also how many listed aircraft were on ADS-B, hour by hour for 400 days: counts only.
 
 Run:  python3 ladd.py          prints the figures and the latest log lines
 """
@@ -35,6 +36,7 @@ LIST_MAX_AGE_S = 45 * 86400        # a new list comes out on the first Thursday 
 MIN_REGISTRATIONS = 1000           # fewer than this in the file: cut short, or not the list at all
 CALL_KEEP_S = 3 * 3600             # a call sign counts as a listed aircraft's this long after it was last seen using it
 FLIGHT_KEEP_S = 24 * 3600          # ... and an FAA flight id this long
+ADSB_HISTORY_H = 400 * 24           # hours of the count of listed aircraft on ADS-B that are kept
 CHECK_EVERY_S = 60.0               # how often the list files are checked for changes
 LOG_EVERY_S = 3600.0
 SAVE_EVERY_S = 600.0
@@ -188,6 +190,7 @@ class LaddGate:
         self.found = 0                                 # listed aircraft the hourly search found on the FAA side
         self.installed = False                         # the FAA's list has been here at some time
         self.planes = DropCounter(clock())
+        self.on_adsb: dict[int, list] = {}             # hour (since 1970) -> [sum, answers, most] of note_adsb's counts
         self.open, self.why = False, "starting"
         self._load_stats()
         self._last_log = self._last_save = clock()
@@ -331,6 +334,14 @@ class LaddGate:
             self.unread += unread
 
     # -- log and figures
+    def note_adsb(self, n, now):
+        """How many listed aircraft are in an adsb.lol answer for the whole country. Kept as a count per hour."""
+        with self.lock:
+            h = self.on_adsb.setdefault(int(now // 3600), [0, 0, 0])
+            h[0] += n; h[1] += 1; h[2] = max(h[2], n)
+            for k in [k for k in self.on_adsb if k <= now // 3600 - ADSB_HISTORY_H]:
+                del self.on_adsb[k]
+
     def dropped_24h(self, now=None) -> int:
         """Aircraft dropped from the FAA data while flying, over 24 hours (or since the start)."""
         with self.lock:
@@ -378,7 +389,8 @@ class LaddGate:
 
     def stats(self) -> dict:
         with self.lock:
-            return {"installed": self.installed, "flagged": dict(self.flagged)}
+            return {"installed": self.installed, "on_adsb": {k: list(v) for k, v in self.on_adsb.items()},
+                    "flagged": dict(self.flagged)}
 
     def save_stats(self, now):
         self._last_save = now
@@ -398,6 +410,7 @@ class LaddGate:
             with open(self.stats_path) as f:
                 d = json.load(f)
             self.installed = bool(d.get("installed"))
+            self.on_adsb = {int(k): [int(x) for x in v] for k, v in (d.get("on_adsb") or {}).items()}
             self.flagged = {str(k): float(t) for k, t in (d.get("flagged") or {}).items()}
             return d
         except FileNotFoundError:
@@ -415,6 +428,16 @@ def report(stats_path="ladd_stats.json", log_path="ladd_log.jsonl", lines=24, no
             d = json.load(f)
         out.append(f"Different listed aircraft dropped from the FAA data in the last {d['dropped_hours']:g} hours: "
                    f"{d['dropped_24h']:,}  (as of {(now - d['saved']) / 60:.0f} min ago)")
+        out += ["", "Listed aircraft on ADS-B at one time:", f"  {'':17} {'Average':>8} {'Most':>6}"]
+        hours = {int(k): v for k, v in d.get("on_adsb", {}).items()}
+        days: dict = {}
+        for h, v in hours.items():
+            days.setdefault(h // 24, []).append(v)
+        line = lambda t, fmt, vs: (f"  {time.strftime(fmt, time.gmtime(t)):17} "
+                                   f"{sum(v[0] for v in vs) / sum(v[1] for v in vs):>8,.0f} {max(v[2] for v in vs):>6,}")
+        out += [line(day * 86400, "%Y-%m-%d", days[day]) for day in sorted(days)[-14:]]
+        out += [line(h * 3600, "%Y-%m-%d %H:00", [hours[h]]) for h in sorted(hours)[-24:]]
+        out += [] if hours else ["  (none counted yet)"]
     except (OSError, ValueError, KeyError):
         out.append(f"No figures yet in {stats_path}")
     try:

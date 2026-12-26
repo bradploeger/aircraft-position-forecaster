@@ -245,13 +245,11 @@ class InTheForecaster(Base):
         self.assertEqual({k: t.src for k, t in self.fc.tracks.items()}, {"~EJA1": "swim"})
         self.adsb("abc999", "EJA1")
         self.assertIsNotNone(self.fc.tracks["abc999"].route)
+        self.adsb("abc999", "EJA1", dbFlags=8)             # only now known to be listed
+        self.assertEqual((self.fc.tracks, set(self.fc.info.db)), ({}, set()))
+        tr = self.fc.adsb_only.tracks["abc999"]
+        self.assertEqual((tr.route, tr.dep, tr.arr, tr.src, tr.sel_alt == tr.sel_alt, len(tr.hist)), (None, "", "", "adsb", False, 1))
         self.assertEqual(self.fc.listed_with_faa_data(), 0)
-        self.adsb("abc999", "EJA1", dbFlags=8)
-        self.fc._strip_listed()
-        tr = self.fc.tracks["abc999"]
-        self.assertEqual((tr.route, tr.dep, tr.arr, tr.src), (None, "", "", "adsb"))
-        self.assertEqual(self.fc.listed_with_faa_data(), 0)
-        self.assertEqual(self.fc.feed_data(self.t)[0]["aircraft"], [])
 
     def test_listed_after_only_radar(self):
         self.radar(sfdps("EJA1"), sfdps("DAL1", pos="35 -90"))
@@ -264,6 +262,82 @@ class InTheForecaster(Base):
         os.utime(self.path("list.txt"), (0, 0))
         self.f.gate.refresh(self.t); self.fc._strip_listed()
         self.assertEqual([(t.route, t.dep) for t in self.fc.tracks.values()], [(None, "")])
+
+    # -- the two sides
+    def fly(self, faa, show=True):
+        """Ten minutes of a listed and an ordinary aircraft on ADS-B, with FAA data or without; returns both feeds."""
+        self.setUp()
+        self.fc.show_listed = show
+        for k in range(10):
+            if faa:
+                flights = [sfdps(cs, hx, g, pos=f"40.1 {-100 + k * 0.1:.1f}", t=f"2026-12-26T00:0{k}:30Z") for cs, hx, g in (
+                    ("EJA1", HX[LISTED], "g1"), ("EJA1", "", "g1"), ("EJA1", "", ""), (LISTED, "", ""), ("DAL1", HX[OTHER], "g2"))]
+                self.radar(*flights)
+            self.t += 40
+            self.fc.ingest(self.fc.cands[0], {"now": self.t * 1000, "ac": [
+                {"hex": hx, "flight": cs, "r": r, "lat": 40.0, "lon": -100.0 + k * 0.1, "seen_pos": 0, "alt_baro": 34000, "gs": 400, "track": 90}
+                for hx, cs, r in ((HX[LISTED], "EJA1", LISTED), (HX[OTHER], "DAL1", OTHER))]}, self.t)
+        return self.fc.feed(self.t)["aircraft"]
+
+    def test_faa_data_makes_no_difference_to_listed_aircraft(self):
+        """The clean room: everything known about them is the same to the last digit, with FAA data or without."""
+        results = []
+        for faa in (True, False):
+            feed = {a["flight"]: a for a in self.fly(faa)}
+            side = self.fc.adsb_only
+            side._learn([])
+            results.append((repr(side.tracks), repr(side.info.db), json.dumps(side.err.to_json()), json.dumps(feed["EJA1"]),
+                            json.dumps(side.snapshot(self.t))))
+            self.assertEqual(feed["DAL1"]["fc"], faa)      # while the other one does get its FAA route
+            self.assertEqual(feed["DAL1"]["dep"], "KSFO" if faa else None)
+        self.assertEqual(*results)
+
+    def test_each_aircraft_is_on_one_side_only(self):
+        self.fly(True)
+        self.assertEqual((set(self.fc.tracks), set(self.fc.adsb_only.tracks)), ({HX[OTHER]}, {HX[LISTED]}))
+        self.assertEqual((set(self.fc.info.db), set(self.f.store.by_call)), ({HX[OTHER]}, {"DAL1"}))
+        self.assertNotIn(HX[LISTED], json.dumps([self.fc.snapshot(self.t), self.fc.state()]))
+        self.write_list("N9ZZ")                            # taken off the list again
+        self.f.gate.refresh(self.t)
+        self.adsb(HX[LISTED], "EJA1")
+        self.assertEqual((set(self.fc.tracks), self.fc.adsb_only.tracks), ({HX[OTHER], HX[LISTED]}, {}))
+
+    def test_listed_aircraft_are_published_only_when_switched_on(self):
+        self.assertFalse(af.SHOW_LISTED)
+        for show in (False, True):
+            feed = {a["hex"]: a for a in self.fly(True, show)}
+            self.assertEqual(set(feed), {HX[OTHER]} | ({HX[LISTED]} if show else set()))
+            doc = self.fc.public_doc(self.t, 0.0, self.fc.snapshot(self.t))
+            self.assertEqual({a["hex"] for a in doc["aircraft"]}, set(feed))
+            self.assertNotIn("ladd", json.dumps([doc, feed]))
+        self.assertEqual((feed[HX[LISTED]]["fc"], feed[HX[LISTED]]["dep"], feed[HX[LISTED]]["p"][0][1]), (False, None, -99.1))
+
+    def test_no_way_in_for_faa_data(self):
+        with self.assertRaises(ValueError):
+            self.fc.adsb_only.swim = self.f
+        self.assertEqual((self.fc.adsb_only.swim, len(self.fc.adsb_only.runways.lat)), (None, 0))
+
+    def test_saved_state_from_before(self):
+        fix = {"t": self.t, "lat": 40, "lon": -100, "alt": 1, "gs": 1, "trk": 1}
+        with open(self.path("pos"), "w") as fh:
+            json.dump({"generated": self.t, "aircraft": [{"hex": HX[r], "reg": r, "flight": "X1", "fix": {"key": HX[r], **fix}}
+                                                          for r in (LISTED, OTHER)]}, fh)
+        self.fc.bootstrap(self.path("pos"))
+        self.assertEqual(set(self.fc.tracks), {HX[OTHER]})
+        self.assertEqual(self.fc.adsb_only.tracks, {})     # those fixes were next to FAA data: not used
+
+    def test_count_history(self):
+        self.fc.use_box, self.fc.demand_path, self.fc.box_every_s = True, "", 20
+        ac = [{"hex": h, "lat": 40, "lon": -100, "seen_pos": 0, "alt_baro": 1000, "gs": 200, "track": 1} for h in HX.values()]
+        self.fc.fetch_box = lambda: {"now": self.t * 1000, "ac": ac}
+        self.t += 60; self.fc.step()
+        ac.pop(0)
+        self.t += 60; self.fc.step()
+        self.assertEqual(list(self.f.gate.on_adsb.values()), [[3, 2, 2]])        # 2, then 1
+        self.f.gate.close()
+        self.assertEqual(self.gate().on_adsb, self.f.gate.on_adsb)
+        self.assertEqual(self.fc.status_doc(self.t)["aircraft"]["tracked"], 3)
+        self.assertRegex(ladd.report(self.path("stats"), self.path("log"), now=self.t), r"2026-12-26 00:00 +2 +2\n")
 
 
 if __name__ == "__main__":

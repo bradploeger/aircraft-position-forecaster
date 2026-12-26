@@ -67,24 +67,42 @@ def _table(text):
     return col, rows
 
 
-def temperatures(text, now=None):
-    """[(lat, lon, deg C), ...] from a metars.cache.csv file: the newest report per station that gives a temperature."""
+def _num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def surface(text, now=None):
+    """Surface readings from a metars.cache.csv file, newest report per station, for the national maps (maps.py):
+    [{"lat", "lon", "elev_m", "temp_c", "dew_c", "wind_dir", "wind_kt", "altim_inhg"}, ...]. A reading the report
+    doesn't give is None. wind_dir is None for variable wind."""
     now = time.time() if now is None else now
     col, rows = _table(text)
-    need = [col[k] for k in ("station_id", "observation_time", "latitude", "longitude", "temp_c")]
+    keys = ("temp_c", "dewpoint_c", "wind_dir_degrees", "wind_speed_kt", "altim_in_hg", "elevation_m")
+    idx = [col[k] for k in ("station_id", "observation_time", "latitude", "longitude")] + [col.get(k) for k in keys]
     out = {}
     for r in rows:
         try:
-            sid, t, lat, lon, tc = (r[i] for i in need)
-            lat, lon, tc = float(lat), float(lon), float(tc)
+            sid, t, lat, lon = (r[i] for i in idx[:4])
+            lat, lon = float(lat), float(lon)
             t = datetime.fromisoformat(t.strip().replace("Z", "+00:00")).timestamp()
         except (IndexError, ValueError):
             continue
-        if not (BOX[0] <= lat <= BOX[1] and BOX[2] <= lon <= BOX[3]) or not -600 < now - t < MAX_AGE_S or not -60 < tc < 60:
+        if not (BOX[0] <= lat <= BOX[1] and BOX[2] <= lon <= BOX[3]) or not -600 < now - t < MAX_AGE_S:
             continue
-        if sid not in out or out[sid][0] < t:
-            out[sid] = (t, lat, lon, tc)
-    return [(lat, lon, tc) for _, lat, lon, tc in out.values()]
+        if sid in out and out[sid][0] >= t:
+            continue
+        tc, dc, wd, wk, al, el = (_num(r[i]) if i is not None and i < len(r) else None for i in idx[4:])
+        ob = {"lat": lat, "lon": lon, "elev_m": el if el is not None and -500 < el < 5000 else None,
+              "temp_c": tc if tc is not None and -60 < tc < 60 else None,
+              "dew_c": dc if dc is not None and -70 < dc < 40 else None,
+              "wind_dir": wd if wd is not None and 0 <= wd <= 360 else None,
+              "wind_kt": wk if wk is not None and 0 <= wk < 150 else None,
+              "altim_inhg": al if al is not None and 27.5 < al < 31.5 else None}
+        out[sid] = (t, ob)
+    return [ob for _, ob in out.values()]
 
 
 def parse(text, now=None):
@@ -115,7 +133,7 @@ def parse(text, now=None):
 class Clouds:
     def __init__(self):
         self.reports, self.loaded = [], 0.0
-        self.temps = []                     # [(lat, lon, deg C), ...] for the temperature map (temps.py)
+        self.surface = []                   # surface readings for the national maps (maps.py)
         self._tag = None
 
     def load(self):
@@ -140,8 +158,8 @@ class Clouds:
         if not found:
             raise ValueError("no usable reports")
         try:
-            self.temps = temperatures(text)
-        except (KeyError, ValueError):      # no temperature column: the clouds still work
+            self.surface = surface(text)
+        except (KeyError, ValueError):      # the columns changed: the clouds still work
             pass
         self.reports, self.loaded, self._tag = found, time.time(), tag
 

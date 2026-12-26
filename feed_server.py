@@ -35,8 +35,10 @@ Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
   /v2/clouds/us/frames                  the loop: the last eight hours of /v2/clouds/us pictures ({"frames": [{id, time, radar}]}),
                                         and how the weather is moving ("motion"), for playback and a short forecast
   /v2/clouds/us/at/{id}                 one picture from the loop (id like 20261225T1931Z), binary like /v2/clouds/us
-  /v2/temps/us                          surface temperature for the whole lower 48 (0.2 degree), binary: see temps.py.
-                                        Spread from airport reports, rebuilt every 30 minutes. 503 until the first map
+  /v2/maps/us/{name}                    national surface maps from airport reports, rebuilt every 30 minutes, binary:
+                                        see maps.py. name: temp, temp-elevation, feels-like, dew-point,
+                                        humidity, feel, pressure, wind.
+                                        503 until the first maps are built
   /health                               feed age and counts (for monitoring)
 Query parameters
   lead=SECONDS   positions this far ahead of now (0-900, default 0)
@@ -328,7 +330,7 @@ ROUTES = [
     (re.compile(r"^/v2/clouds/us/at/(\d{8}T\d{4}Z)/?$"), "frame"),
     (re.compile(rf"^/v2/clouds/3d/{NUM}/{NUM}/{NUM}/?$"), "cloud3d"),
     (re.compile(r"^/v2/storms/us/?$"), "storms"),
-    (re.compile(r"^/v2/temps/us/?$"), "temps"),
+    (re.compile(r"^/v2/maps/us/([a-z\-]+)/?$"), "maps"),
     (re.compile(rf"^/v2/storms/{NUM}/{NUM}/{NUM}/?$"), "storms"),
     (re.compile(r"^/v2/all/?$"), "all"),
     (re.compile(r"^/v2/hex/([0-9a-fA-F,]{6,})/?$"), "hex"),
@@ -346,7 +348,7 @@ class Handler(BaseHTTPRequestHandler):
     sat: SatClouds = None
     storms = None
     cloud3d = None
-    temps = None
+    maps = None
     auth: dict = {}                         # version -> secret; empty = count every request as demand
     cache: dict = {}
     cache_lock = threading.Lock()
@@ -459,12 +461,16 @@ class Handler(BaseHTTPRequestHandler):
             body = self.cloud3d.frame(m.group(1))
             # A past picture never changes, so it can be kept a long time
             return self._send_storms(body, max_age=86400) if body else self._send(404, {"msg": "that picture isn't in the loop (it keeps eight hours)"})
-        if kind == "temps":
-            if self.temps is None:
-                return self._send(503, {"msg": "the temperature map is turned off on this server"}, max_age=0)
-            if self.temps.us is None:
-                return self._send(503, {"msg": "building the first map", "loading": True}, max_age=0)
-            return self._send_storms(self.temps.us, max_age=300)
+        if kind == "maps":
+            from maps import NAMES
+            if m.group(1) not in NAMES:
+                return self._send(404, {"msg": "no such map; try " + ", ".join(NAMES)})
+            if self.maps is None:
+                return self._send(503, {"msg": "the surface maps are turned off on this server"}, max_age=0)
+            gz = self.maps.gz.get(m.group(1))
+            if gz is None:
+                return self._send(503, {"msg": "building the first maps", "loading": True}, max_age=0)
+            return self._send_storms(gz, max_age=300)
         if kind == "storms":
             lat, lon, r = (float(x) for x in m.groups() or (0, 0, 1))
             if not (-90 <= lat <= 90 and -180 <= lon <= 180) or r <= 0:
@@ -592,8 +598,8 @@ def main():
     if not pub:
         logging.info("publish: off (no MSCLO_S3_* settings): viewers read everything from this server, and the loop is kept in memory only")
     if Handler.clouds is not None:
-        from temps import Temps
-        Handler.temps = Temps(Handler.clouds, publisher=pub).start()
+        from maps import Maps
+        Handler.maps = Maps(Handler.clouds, publisher=pub).start()
     if args.storms and Storms:
         Handler.storms = Storms(publisher=pub).start()
     elif args.storms:

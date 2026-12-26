@@ -6,7 +6,7 @@ What's published (all public, all gzipped with Content-Encoding: gzip, so browse
   msclo/clouds-us.bin.gz         the newest /v2/clouds/us                      max-age=60
   msclo/frames.json              the loop's list and motion (/v2/clouds/us/frames)   max-age=30
   msclo/frames/{id}.bin.gz       one past picture (/v2/clouds/us/at/{id})      max-age=86400, immutable
-  msclo/temps-us.bin.gz          the newest /v2/temps/us (every 30 minutes)    max-age=300
+  msclo/maps/{name}.bin.gz       the newest /v2/maps/us/{name} (every 30 minutes, see maps.py)   max-age=300
 
 Uploads run one at a time on their own thread. A file that changes often (frames.json, the newest pictures) is only
 sent in its newest form: if it changes again before its turn, the older copy is never sent.
@@ -16,7 +16,7 @@ import gzip, json, logging, threading
 from collections import OrderedDict
 
 PREFIX = "msclo/"
-LIVE_S, LIST_S, PAST_S, TEMPS_S = 60, 30, 86400, 300
+LIVE_S, LIST_S, PAST_S, MAPS_S = 60, 30, 86400, 300
 
 
 class Publisher:
@@ -48,8 +48,8 @@ class Publisher:
     def clouds(self, gz):
         self.put("clouds-us.bin.gz", gz, LIVE_S)
 
-    def temps(self, gz):
-        self.put("temps-us.bin.gz", gz, TEMPS_S)
+    def map(self, name, gz):
+        self.put(f"maps/{name}.bin.gz", gz, MAPS_S)
 
     def frame(self, frame_id, gz):
         self.put(f"frames/{frame_id}.bin.gz", gz, PAST_S, immutable=True)

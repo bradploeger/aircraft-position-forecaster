@@ -35,6 +35,8 @@ ADS-B position forecaster for the lower 48 (adsb.lol v2 API + optional FAA SWIM)
   how old an ADS-B fix would have to be to be as wrong as a fresh radar fix (RadarModel). A radar fix is
   treated as an ADS-B fix that much older, both when choosing between them and when timing queries.
 - Forecasts are kept for up to MAX_STALE_S (15 min).
+- Aircraft on the FAA's LADD list never meet the FAA data: they are dropped from it as it arrives (ladd.py), and
+  tracked apart from everything else, from ADS-B alone (AdsbOnly). They aren't published unless SHOW_LISTED_AIRCRAFT=1.
 - What gets published (feed.npz, public_positions.json) follows one rule: an aircraft gets a
   forecast position and path only when it has FAA data (a SWIM flight-plan route it is
   following). Every other aircraft is reported where it was last actually seen, with the age of
@@ -42,7 +44,7 @@ ADS-B position forecaster for the lower 48 (adsb.lol v2 API + optional FAA SWIM)
   internally to choose queries and to learn error rates, but it is never published.
 
 Files
-  positions.json         internal: every tracked aircraft + raw fixes + scheduler state
+  positions.json         internal: every tracked aircraft that isn't on the LADD list + raw fixes + scheduler state
                          (reloaded at startup to resume tracking; written every STATE_SAVE_EVERY_S)
   public_positions.json  LADD aircraft removed, no internal state (written every STATE_SAVE_EVERY_S;
                          live traffic is served from feed.npz by feed_server.py)
@@ -155,6 +157,9 @@ OBSERVED_MAX_S = 120.0         # aircraft without FAA route data: published at t
 SWIM_PREFER_S = 15.0           # radar fix counted as an ADS-B fix this much older, until RadarModel has learned better
 HIST_EVERY_S = 60.0            # keep one past state per minute for forecast scoring           # use a SWIM radar position over ADS-B only if this much newer
 EARTH_NM = 3440.065
+# Whether aircraft on the FAA's LADD list are published, from ADS-B data that never touched FAA data (AdsbOnly). Off
+# unless the FAA has said that's allowed.
+SHOW_LISTED = os.environ.get("SHOW_LISTED_AIRCRAFT", "").lower() in ("1", "true", "yes")
 STATUS_EVERY_S = 60.0          # status.json
 COUNT_EVERY_S = 300.0          # aircraft counts kept for the status page: one every 5 minutes ...
 STATUS_KEEP_S = 86400.0        # ... and queries and counts for this long
@@ -597,10 +602,10 @@ class AircraftDB:
 # ----------------------------------------------------------------------------- runways
 class Runways:
     """Runway ends from the NASR files, used to work out when an aircraft lands."""
-    def __init__(self, folder="nasr"):
+    def __init__(self, folder="nasr"):      # None: no runways
         ends, elev = {}, {}
         for fn in ("APT_BASE.csv", "APT_RWY_END.csv"):
-            path = next((os.path.join(d, fn) for d, _, fs in os.walk(folder) if fn in fs), None)
+            path = next((os.path.join(d, fn) for d, _, fs in os.walk(folder or "") if fn in fs), None)
             if path is None:
                 continue
             with open(path, newline="", encoding="utf-8", errors="replace") as f:
@@ -626,7 +631,7 @@ class Runways:
         self.index()
         if rows:
             logging.info("runways: %d runway ends", len(rows))
-        else:
+        elif folder is not None:
             logging.warning("no runway data (APT_RWY_END.csv) in %r: landings can't be forecast", folder)
 
     def index(self):
@@ -1101,7 +1106,8 @@ class Candidate:
 
 
 class Forecaster:
-    def __init__(self, fetch=None, clock=time.time, swim=None, min_interval=MIN_INTERVAL_S, fetch_box=None, gate=None):
+    def __init__(self, fetch=None, clock=time.time, swim=None, min_interval=MIN_INTERVAL_S, fetch_box=None, gate=None,
+                 runways=None):
         self.tracks: dict[str, Track] = {}
         self.err = ErrorModel()
         self.radar = RadarModel()
@@ -1141,7 +1147,9 @@ class Forecaster:
         self.uids: dict[str, str] = {}         # track key -> its ICAO-registration-type identifier (see uid)
         self.call_hex: dict[str, tuple] = {}   # callsign -> (hex, time), learned from ADS-B
         self.db = None                         # AircraftDB, set by run()
-        self.runways = Runways(swim.cfg["nasr_dir"] if swim is not None else "nasr")
+        self.runways = runways or Runways(swim.cfg["nasr_dir"] if swim is not None else "nasr")
+        self.adsb_only = None if isinstance(self, AdsbOnly) else AdsbOnly(clock)     # the listed aircraft
+        self.show_listed = SHOW_LISTED         # publish them, from ADS-B alone
         self.query_jitter_nm = QUERY_JITTER_NM
         self.time_jitter = TIME_JITTER
 
@@ -1458,18 +1466,34 @@ class Forecaster:
         for key, tr in list(self.tracks.items()):
             if gate.open and not gate.faa_listed(tr.hex, tr.flight):
                 continue
-            if tr.src == "swim":
-                del self.tracks[key]
+            if tr.src == "swim" or gate.listed(tr.hex, callsign=tr.flight):    # the next ADS-B report starts it afresh
+                del self.tracks[key]                                           # in adsb_only
             elif tr.route is not None or tr.dep or tr.arr:
                 tr.route, tr.dep, tr.arr = None, "", ""
                 tr.phase = classify(tr)
                 tr.__dict__.pop("_feed", None)
         self.to_learn = [(a, b) for a, b in self.to_learn if gate.open and not gate.faa_listed(b.hex, b.flight)]
 
+    def _split(self, ac, t_now, now):
+        """Sends the listed aircraft in an adsb.lol answer to adsb_only, and returns the others."""
+        if self.gate is None:
+            return ac
+        listed, others = [], []
+        for a in ac:
+            (listed if self.gate.saw_adsb(a, t_now) else others).append(a)
+        self._strip_listed()                               # those only now known to be listed
+        for a in listed:
+            self.info.db.pop(a["hex"], None)
+        for a in others:
+            self.adsb_only.tracks.pop(a.get("hex"), None)  # no longer listed
+        self.adsb_only.ingest(Candidate("listed", 0.0, 0.0), {"now": t_now * 1000, "ac": listed}, now)
+        return others
+
     def listed_with_faa_data(self) -> int:
-        """Listed aircraft with FAA data: 0 unless something is wrong. For the hourly check in ladd_log.jsonl."""
-        n = sum(1 for tr in self.tracks.values() if (tr.src == "swim" or tr.route is not None or tr.dep or tr.arr)
-                and self.gate.faa_listed(tr.hex, tr.flight))
+        """Listed aircraft on this side, which has FAA data: 0 unless something is wrong. For the hourly check in
+        ladd_log.jsonl."""
+        n = sum(1 for tr in self.tracks.values() if self.gate.listed(tr.hex, callsign=tr.flight) or (
+            (tr.src == "swim" or tr.route is not None or tr.dep or tr.arr) and self.gate.faa_listed(tr.hex, tr.flight)))
         return n + (self.swim.store.listed_count() if self.swim is not None else 0)
 
     # -- SWIM helpers
@@ -1629,6 +1653,8 @@ class Forecaster:
     def ingest(self, cand: Candidate, data: dict, now: float):
         t_now = data.get("now", now * 1000) / 1000.0
         ac = data.get("ac") or []
+        total = len(ac)
+        ac = self._split(ac, t_now, now)
         new = 0
         to_learn = []
         updated = []
@@ -1636,8 +1662,6 @@ class Forecaster:
             hx = a.get("hex")
             if hx:
                 self.info.update(hx, a, t_now)
-                if self.gate is not None:
-                    self.gate.saw_adsb(a, t_now)           # if it's listed: drops FAA data under its call sign
             flight = (a.get("flight") or "").strip().upper()
             if hx and flight:
                 self.call_hex[flight] = (hx, t_now)
@@ -1696,7 +1720,7 @@ class Forecaster:
             cand.new_rate += 0.3 * (new / interval - cand.new_rate)
         cand.expected = len(ac) if cand.expected < 0 else cand.expected + 0.5 * (len(ac) - cand.expected)
         cand.last_t = now
-        return len(ac), new
+        return total, new
 
     def expire(self, now):
         for hx in [h for h, t in self.tracks.items() if now - t.t > MAX_STALE_S or now > t.end + LANDED_GRACE_S]:
@@ -1750,13 +1774,35 @@ class Forecaster:
             if not r.get("forecast") and r.get("age_s", 0) > OBSERVED_MAX_S:
                 continue                                   # no FAA data and no recent report: not shown
             q = {k: v for k, v in r.items() if k not in ("fix", "source", "known")}
+            q["flags"] = [f for f in (q.get("flags") or []) if f != "ladd"] or None
             pub.append(q)
         return pub
 
+    def public_doc(self, now, lead_s, snap):
+        """public_positions.json: put together from the two sides like feed_data."""
+        pub = self.public_snapshot(snap)
+        if self.show_listed:
+            pub += self.adsb_only.public_snapshot(self.adsb_only.snapshot(now, lead_s))
+        return {"generated": now, "lead_s": lead_s, "attribution": "Contains data from adsb.lol (ODbL)", "aircraft": pub}
+
     def feed_data(self, now):
-        """Public traffic feed: LADD aircraft removed, each aircraft with a forecast path sampled at
+        """The public traffic feed. The two sides meet here and nowhere else: this side, which has FAA data and no
+        listed aircraft, then, only if show_listed is on, the listed ones from adsb_only."""
+        meta, P, S = self._feed_arrays(now)
+        if self.show_listed:
+            m2, P2, S2 = self.adsb_only._feed_arrays(now)
+            meta, P, S = meta + m2, np.concatenate([P, P2]), np.concatenate([S, S2])
+        head = {"generated": now, "leads": list(FEED_LEADS), "max_stale": MAX_STALE_S, "path_max": PATH_MAX_S,
+                "observed_max": OBSERVED_MAX_S,
+                "attribution": "Contains data from adsb.lol (ODbL). Forecast positions only where FAA route data exists; "
+                               "otherwise last reported positions. Not for navigation.",
+                "aircraft": meta}
+        return head, P, S
+
+    def _feed_arrays(self, now):
+        """This side's part of the feed: LADD aircraft removed, each aircraft with a forecast path sampled at
         FEED_LEADS so feed_server.py can answer for any time in the next 15 min and draw paths up to
-        30 min ahead. Returns (header with per-aircraft details, P[n, leads, 3] = lat/lon/alt, S[n, leads] = sigma NM)."""
+        30 min ahead. Returns (per-aircraft details, P[n, leads, 3] = lat/lon/alt, S[n, leads] = sigma NM)."""
         trs = []
         recs = []
         listing = self.gate.version if self.gate is not None else None
@@ -1808,12 +1854,7 @@ class Forecaster:
                 m["age"] = round(now - tr.t, 1)
                 m["arrive"] = self._arrival_s(tr, now)
                 meta.append(m)
-        head = {"generated": now, "leads": list(FEED_LEADS), "max_stale": MAX_STALE_S, "path_max": PATH_MAX_S,
-                "observed_max": OBSERVED_MAX_S,
-                "attribution": "Contains data from adsb.lol (ODbL). Forecast positions only where FAA route data exists; "
-                               "otherwise last reported positions. Not for navigation.",
-                "aircraft": meta}
-        return head, P, S
+        return meta, P, S
 
     def feed(self, now):
         """The feed as one JSON document (the format feed.json has always had)."""
@@ -1893,7 +1934,8 @@ class Forecaster:
                 continue
             if not tr.hex or now - tr.t > MAX_STALE_S or (tr.src == "swim" and (tr.alt > 60000 or abs(tr.vr) > MAX_VR_FPM)):
                 continue
-            if self.gate is not None and tr.src == "swim" and self.gate.faa_listed(tr.hex, tr.flight):
+            if self.gate is not None and (self.gate.listed(tr.hex, a.get("reg"), tr.flight)
+                                          or tr.src == "swim" and self.gate.faa_listed(tr.hex, tr.flight)):
                 continue
             tr.vr = sane_vr(tr.vr)
             self._attach_route(tr)
@@ -1953,8 +1995,8 @@ class Forecaster:
 
     def age_sum_now(self, now) -> float:
         """Summed position age of the aircraft a box query would refresh: those in the last answer."""
-        tracks = self.tracks
-        return sum(self.position_age(tr, now) for hx in self.box_seen if (tr := tracks.get(hx)) is not None)
+        tracks, listed = self.tracks, self.adsb_only.tracks
+        return sum(self.position_age(tr, now) for hx in self.box_seen if (tr := tracks.get(hx) or listed.get(hx)) is not None)
 
     def age_threshold(self, now) -> float:
         """Age-seconds to wait for before the next query, so that today's remaining quota lasts the day and
@@ -2041,6 +2083,7 @@ class Forecaster:
     def step(self):
         now = self.clock()
         self.expire(now)
+        self.adsb_only.expire(now)
         self.refresh_radar_ages(now)
         self._strip_listed()
         self.merge_swim(now)
@@ -2101,7 +2144,9 @@ class Forecaster:
             if not isinstance(data, dict) or not isinstance(data.get("ac"), list):
                 raise ValueError("no aircraft list in the answer")
             n, new = self.ingest(self.box_cand, data, now)
-            self._box_circles(data["ac"], now)
+            self._box_circles([a for a in data["ac"] if a.get("hex") not in self.adsb_only.tracks], now)
+            if self.gate is not None:
+                self.gate.note_adsb(sum(1 for a in data["ac"] if a.get("hex") in self.adsb_only.tracks), now)
             if self.box_last is not None and BOX_MIN_S <= now - self.box_last <= BOX_MAX_S:
                 gap = now - self.box_last          # the age sum grew by about n_eff a second over the gap
                 self.traffic.learn(now - gap / 2, 2 * self.age_area / gap ** 2)
@@ -2128,7 +2173,7 @@ class Forecaster:
         """Keeps the aircraft count every COUNT_EVERY_S, and forgets counts and queries over a day old."""
         if not self.count_log or now - self.count_log[-1][0] >= COUNT_EVERY_S:
             radar = sum(1 for tr in self.tracks.values() if tr.src == "swim")
-            self.count_log.append((now, len(self.tracks) - radar, radar))
+            self.count_log.append((now, len(self.tracks) + len(self.adsb_only.tracks) - radar, radar))
         for log in (self.count_log, self.query_log):
             while log and now - log[0][0] > STATUS_KEEP_S:
                 log.popleft()
@@ -2143,6 +2188,7 @@ class Forecaster:
                 per_hour[i][1 if ok else 2] += 1
         day = [q for q in self.query_log if now - q[0] <= STATUS_KEEP_S]
         radar = sum(1 for tr in self.tracks.values() if tr.src == "swim")
+        tracked = len(self.tracks) + len(self.adsb_only.tracks)
         box = self.box_mode(now)
         err = {}
         for p in PHASES:
@@ -2154,7 +2200,7 @@ class Forecaster:
             err[p] = row
         return {
             "generated": now,
-            "aircraft": {"tracked": len(self.tracks), "adsb": len(self.tracks) - radar, "radar": radar},
+            "aircraft": {"tracked": tracked, "adsb": tracked - radar, "radar": radar},
             "history": [[round(t), a, r] for t, a, r in self.count_log],
             "queries": {
                 "day": len(day), "failed": sum(1 for q in day if not q[2]),
@@ -2214,16 +2260,17 @@ class Forecaster:
 
     def run(self, out_path="positions.json", lead_s=0.0, bootstrap=True, info_path="aircraft_info.json",
             public_path="public_positions.json", feed_path="feed.npz", status_path="status.json"):
-        self.db = AircraftDB()
+        self.db = self.adsb_only.db = AircraftDB()
         self.db.housekeeping(self.clock())
         if bootstrap:
             self.info.load(info_path)
             self.info.trim(self.clock())
             if self.gate is not None:                      # adsb.lol's LADD flags, and those aircraft's call signs
-                for hx, rec in self.info.db.items():
+                for hx, rec in list(self.info.db.items()):
                     fresh = self.clock() - rec.get("last_seen", 0) <= CALL_HEX_MAX_AGE_S
-                    self.gate.saw_adsb({"hex": hx, "r": rec.get("r"), "dbFlags": rec.get("dbFlags"),
-                                        "flight": rec.get("flight") if fresh else ""}, rec.get("last_seen", 0))
+                    if self.gate.saw_adsb({"hex": hx, "r": rec.get("r"), "dbFlags": rec.get("dbFlags"),
+                                           "flight": rec.get("flight") if fresh else ""}, rec.get("last_seen", 0)):
+                        del self.info.db[hx]               # adsb_only has its own details, in memory only
             for hx, rec in self.info.db.items():           # who flew which callsign in the last few hours
                 cs, seen = rec.get("flight"), rec.get("last_seen", 0)
                 if cs and self.clock() - seen <= CALL_HEX_MAX_AGE_S and seen > self.call_hex.get(cs, (None, 0))[1]:
@@ -2253,9 +2300,7 @@ class Forecaster:
             if now - last_state >= STATE_SAVE_EVERY_S:
                 snap = self.snapshot(now, lead_s)
                 self._write(out_path, {"generated": now, "lead_s": lead_s, "aircraft": snap, "state": self.state()})
-                self._write(public_path, {"generated": now, "lead_s": lead_s,
-                                          "attribution": "Contains data from adsb.lol (ODbL)",
-                                          "aircraft": self.public_snapshot(snap)})
+                self._write(public_path, self.public_doc(now, lead_s, snap))
                 last_state = now
             self.note_counts(now)
             if status_path and now - last_status >= STATUS_EVERY_S:
@@ -2264,6 +2309,7 @@ class Forecaster:
                 self.write_feed(feed_path, now); last_feed = now
             if now - last_info_save >= INFO_SAVE_EVERY_S:
                 self.info.trim(now)
+                self.adsb_only.info.trim(now)
                 self.info.save(info_path); last_info_save = now
             self.db.housekeeping(now)
             if self.swim is not None:
@@ -2286,6 +2332,40 @@ class Forecaster:
             if now < (d := self.next_deadline(now)) < next_t:
                 next_t = d
             time.sleep(max(0.0, next_t - self.clock()))
+
+
+class AdsbOnly(Forecaster):
+    """Aircraft on the FAA's LADD list, tracked from ADS-B alone, so that where they are and everything else known about
+    them never touched FAA data.
+
+    What comes in is their records from adsb.lol's answers, and the community aircraft database (type and registration).
+    There is no way in for SWIM data: no flight plans, routes, radar positions, assigned altitudes, or figures learned
+    from them, and not even the FAA's public runway data. It has its own tracks, aircraft details and error model, all in
+    memory only. The Forecaster beside it, which has the FAA data, hands it the records and reads its part of the feed;
+    the only FAA information that decides anything here is the LADD list itself.
+
+    Without a route these aircraft can't be given a published forecast, like any aircraft without FAA data: they
+    would be shown where they were last seen, for up to OBSERVED_MAX_S."""
+
+    def __init__(self, clock=time.time):
+        super().__init__(fetch=self._no_fetch, fetch_box=self._no_fetch, clock=clock, runways=Runways(None))
+
+    @property
+    def swim(self):
+        return None
+
+    @swim.setter
+    def swim(self, value):
+        if value is not None:
+            raise ValueError("no FAA data may be given to AdsbOnly")
+
+    @staticmethod
+    def _no_fetch(*_):
+        raise RuntimeError("AdsbOnly gets its data from the Forecaster's queries")
+
+    def blocked(self, rec) -> bool:
+        """Listed aircraft are all there are here; whether any are published is up to Forecaster.show_listed."""
+        return False
 
 
 if __name__ == "__main__":
@@ -2334,6 +2414,8 @@ if __name__ == "__main__":
     fc.query_jitter_nm, fc.time_jitter = max(0.0, args.jitter_nm), max(0.0, args.time_jitter)
     fc.budget.limit, fc.demand_path = max(0, args.daily_budget), args.demand
     fc.use_box, fc.box_every_s = not args.no_box, max(0.0, args.box_every)
+    if fc.show_listed:
+        logging.warning("SHOW_LISTED_AIRCRAFT is on: aircraft on the LADD list are published, from ADS-B alone")
     fc.run(
         args.out, args.lead, bootstrap=not args.fresh, info_path=args.info, public_path=args.public,
         feed_path=args.feed, status_path=args.status)

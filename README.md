@@ -244,7 +244,7 @@ pass `/status` through to `feed_server.py`.
 ## Privacy
 
 Request coordinates are rounded to 0.1° and nothing writes an access log, so no user location finer than
-0.1° is stored. `demand.json` holds only circle names and times. LADD aircraft are removed from every public output.
+0.1° is stored. `demand.json` holds only circle names and times. LADD aircraft are kept apart and left out of every public output ([below](#ladd-aircraft)).
 Cloud reports and radar are downloaded for the whole country at once, so the weather service can't tell where anyone is looking.
 
 ## LADD aircraft
@@ -261,6 +261,25 @@ registrations (cut short, or a sign-in page saved by mistake), or has gone missi
 time, the community flags are used on their own; put `LADD_REQUIRED=1` in `/etc/adsb-forecaster.env` to keep FAA data off until then.
 The age is the file's modification time.
 
+### Two sides
+
+| | Has | Aircraft |
+|---|---|---|
+| `Forecaster` | FAA data and ADS-B. An ADS-B fix replaces a radar one, then follows the FAA route | Everything not on the LADD list |
+| `AdsbOnly` | ADS-B only: adsb.lol's records and the community aircraft database | Only aircraft on the LADD list |
+
+Each adsb.lol answer is split between them as it arrives, so an aircraft is only ever on one side. `AdsbOnly` has its own tracks,
+aircraft details and error model, in memory only, and no way in for flight plans, routes, radar positions or anything learned from
+them. A test flies the same aircraft with FAA data and without, and checks that everything `AdsbOnly` knows and would publish is
+identical. The two sides meet in `Forecaster.feed_data`, when the feed is written. What they share: the LADD list decides which side
+an aircraft is on, and one adsb.lol request serves both sides (there's one quota), so its timing depends on all traffic.
+
+**Listed aircraft aren't published.** `SHOW_LISTED_AIRCRAFT=1` in `/etc/adsb-forecaster.env` would add them to the public feed, from
+the ADS-B side alone. Leave it off unless the FAA has confirmed that's allowed. They'd be shown where they were last seen, for up to 2
+minutes, like every aircraft without an FAA route. Straight-line forecasts from ADS-B alone are less accurate: 10.6 NM off
+on average (RMS) against 6.1 NM along the route at altitude, and 16.2 against 7.6 NM near airports (live, December 2026,
+fixes at least a minute old).
+
 `python3 ladd.py` shows the figures and the log:
 
 - `ladd_log.jsonl` has a line an hour with how many FAA flight messages were checked and dropped, which list was in use (its
@@ -268,6 +287,8 @@ The age is the file's modification time.
 - `ladd_stats.json` has the number of different listed aircraft dropped in the last 24 hours. Repeats are spotted with 24 hourly Bloom
   filters, kept only in memory, each with its own random key and random noise in it, and thrown away after 24 hours. So nothing can say
   which aircraft they were, and the count starts over after a restart.
+  It also has the history of how many listed aircraft were on ADS-B at one time: the average and the most, by hour, for 400 days.
+  Hours when no one was watching, so nothing was asked of adsb.lol, are left out.
 
 ## Data terms
 

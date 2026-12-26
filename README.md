@@ -92,10 +92,21 @@ projection:
   around 5 am Eastern), learns from what it measures, and is saved with the forecaster's state.
 - Queries not sent while nobody was looking, or across a restart, speed up the rest of the day, and the day
   never goes over quota.
+- One query of the quota is kept spare, and the last of the rest goes out at 23:59:55 UTC, 5 s before the count
+  resets: with 1,000 a day, that's number 999.
+- If so many are left that they only just fit in 20 s apart, they go out even with nobody looking, so none are
+  wasted. With 1,000 a day and nobody looking all day, that starts about 18:27 UTC. A quota above 4,320 can't be
+  used up 20 s apart, so with one the forecaster polls every 20 s all day.
 
 With 1,000 a day: about every 67 s through the Eastern afternoon, every 90 s at 11 pm, every 171 s at
-5 am. Queries are never closer than 30 s or further apart than 15 minutes, and a failed query is retried
-after a normal gap. Only while anyone has requested traffic in the last 15 minutes; no queries otherwise.
+5 am. Queries are never further apart than 15 minutes while enough are left, and a failed query is retried after a
+normal gap. Apart from using up the quota, queries only go out while anyone has requested traffic in the last
+15 minutes.
+
+**No two requests to adsb.lol are ever less than 20 s apart**, whatever they are: box or circle, retries, another
+key, or after a restart. The time and today's counts are written to `last_request.json` before each request. If
+that file is missing at startup, the first request waits 20 s.
+
 `--box-every SECONDS` fixes the spacing instead.
 
 ### What a radar fix is worth
@@ -127,9 +138,10 @@ When polling circles, the forecaster only polls where someone is looking:
   little toward every circle.
 - `adsb_forecaster.py` never polls a circle with no request in the last 15 minutes, however stale its
   traffic. Among the rest it picks the biggest uncertainty reduction, weighted by how much each circle is
-  being viewed. With nobody looking, it makes no queries.
+  being viewed. With nobody looking, it makes no queries, except to use up
+  the day's quota (above), when it picks among all circles.
 - The daily budget (`--daily-budget`, default 500, counted per UTC day like adsb.lol) is spread over the
-  rest of the day, with a burst of 20 when someone starts looking. Unused queries roll into later in the day.
+  rest of the day, with up to 20 sent 20 s apart when someone starts looking. Unused queries roll into later in the day.
 - `--demand ""` turns demand weighting off and polls everywhere, as before.
 
 `/v2/clouds` and `/v2/storms` requests don't count.

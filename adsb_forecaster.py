@@ -14,12 +14,14 @@ ADS-B position forecaster for the lower 48 (adsb.lol v2 API + optional FAA SWIM)
   it speeds up slowly while requests succeed, backs off on HTTP 429, remembers the
   interval that triggered the 429, and only re-probes faster after a hold period that
   doubles each time the same limit is hit, so 429s become rare once the limit is found.
-  Never queries the same circle more than once per 20 s.
-- Only polls when people are looking, and only circles they are looking at: feed_server.py records the circle of each
+- Never sends adsb.lol two requests less than 20 s apart, across retries, keys and restarts.
+- Only polls when people are looking (except to use up the day's quota, below), and only circles they are looking at: feed_server.py records the circle of each
   traffic request in demand.json, and a circle with no request in 15 minutes is skipped
   however stale its traffic is. Among the rest, picks the circle whose refresh removes the
   most forecast uncertainty, weighted by how much it is being viewed.
-- Spreads a daily query budget (adsb.lol's quota, 500 by default) across the UTC day.
+- Spreads a daily query budget (adsb.lol's quota, 500 by default) across the UTC day, less one spare, with
+  the last request at 23:59:55 UTC. If so many are left that they only just fit in 20 s apart, they go out
+  even with nobody looking, so none go to waste.
 - Dead-reckons each aircraft with ground speed + track (wind included), decaying turn
   rate, acceleration, and vertical rate capped at the selected/assigned altitude.
 - With SWIM (swim_ingest.py) it also:
@@ -47,6 +49,7 @@ Files
   aircraft_info.json     per-aircraft details keyed by ICAO hex (identity only once unseen for an hour)
   aircraft_db.sqlite     type / registration / LADD flag per airframe (downloaded, refreshed weekly)
   swim_plans.json        flight plan cache (written by swim_ingest.py)
+  last_request.json      when the last adsb.lol request went out and today's counts, written before each request
   demand.json            read only: which circles are being viewed (written by feed_server.py)
   status.json            aircraft counts and queries over the last 24 hours, error model figures (written every
                          minute; feed_server.py shows it at /status)
@@ -77,7 +80,7 @@ BOX = (24.0, 50.0, -125.0, -66.0)      # south, north, west, east: the lower 48
 BOX_RETRY_S = 3600.0                   # once the box query isn't accepted, poll circles this long before trying it again
 BOX_TIMEOUT_S = 40.0                   # the whole country is about 3.7 MB (570 KB compressed)
 BOX_GONE_CODES = (400, 403, 404, 405, 410)
-BOX_MIN_S, BOX_MAX_S = 30.0, 900.0     # box queries never closer together or further apart than this
+BOX_MIN_S, BOX_MAX_S = 20.0, 900.0     # box queries never closer together or further apart than this
 # Aircraft flying over the lower 48 by UTC hour, relative: the starting guess for TrafficCurve, from the
 # server's daily traffic. Lowest around 10 UTC (5 am Eastern), a broad peak from mid-morning Eastern to evening Pacific.
 TRAFFIC_PRIOR = (5.5, 5.0, 4.5, 4.0, 3.3, 2.5, 1.8, 1.3, 1.0, 0.9, 0.9, 1.1,
@@ -93,14 +96,19 @@ GROUND_COAST_S = 15.0          # taxiing aircraft are not moved further ahead th
 MAX_ALT_FT = 51000.0           # forecasts never climb above this (or above the reported altitude, if higher)
 STATE_VERSION = 2
 USER_AGENT = "adsb-forecaster/1.1 (personal, non-commercial)"
-START_INTERVAL_S = 5.0         # initial time between queries; tuned automatically afterwards
-MIN_INTERVAL_S = 1.0           # never faster than this (override with --min-interval)
+MIN_GAP_S = 20.0               # never two adsb.lol requests closer together than this, of any kind: retries,
+                               # other keys and restarts included. No option goes below it.
+START_INTERVAL_S = 20.0        # initial time between circle queries; tuned automatically afterwards
+MIN_INTERVAL_S = MIN_GAP_S     # circles never faster than this (--min-interval can only raise it)
 MAX_INTERVAL_S = 60.0
 QUERY_JITTER_NM = 3.0          # Gaussian noise (std dev, NM) added to each query point; 0 = off
 TIME_JITTER = 0.15             # Gaussian noise on the wait between queries (fraction of interval); 0 = off
 DAILY_BUDGET = int(os.environ.get("ADSBLOL_DAILY_BUDGET") or 500)   # per UTC day; 500 = adsb.lol's keyless quota
 FALLBACK_BUDGET = int(os.environ.get("ADSBLOL_FALLBACK_BUDGET") or 1000)   # the fallback key's daily quota
 KEYLESS_BUDGET = 500
+QUOTA_SPARE = 1                # requests of the daily quota never used
+LAST_QUERY_BEFORE_RESET_S = 5.0    # the day's last request goes out this long before the quota resets (23:59:55 UTC)
+REQUEST_LOG = "last_request.json"  # when the last request went out and how many today, written before each one
 KEY_RETRY_S = 3600.0           # a rejected key is tried again after this long
 LEARN_SHARE = 4                # score about 1 in this many past forecasts against the new positions
 LEARN_BATCH = 2000             # forecasts are scored together once this many are waiting,
@@ -859,7 +867,10 @@ class QueryBudget:
     A token bucket refilled at (queries left today) / (seconds left today), holding at most BUDGET_BURST:
     when someone starts looking, the first queries go out quickly, then they are spread out. Queries not
     used while nobody is looking raise the rate for the rest of the day. Every attempt counts, including
-    ones answered with an error, since the server counts them too."""
+    ones answered with an error, since the server counts them too.
+
+    QUOTA_SPARE of the quota is never used, and the last of the rest is kept for LAST_QUERY_BEFORE_RESET_S
+    before midnight, so nothing is left over when the count resets (see must_send and hold)."""
 
     def __init__(self, limit=DAILY_BUDGET, burst=BUDGET_BURST, clock=time.time):
         self.limit, self.burst = int(limit), float(burst)
@@ -868,12 +879,19 @@ class QueryBudget:
         self.tokens = self.burst
         self.t = clock()
 
+    @property
+    def usable(self) -> int:
+        return max(1, self.limit - QUOTA_SPARE)
+
+    def last_send(self, now) -> float:
+        """When the day's last request should go out."""
+        return (now // 86400 + 1) * 86400 - LAST_QUERY_BEFORE_RESET_S
+
     def _roll(self, now):
         day = int(now // 86400)
         if day != self.day:
             self.day, self.used = day, 0
-        left = self.limit - self.used
-        rate = left / max(60.0, (day + 1) * 86400 - now)
+        rate = max(0, self.usable - self.used) / max(60.0, self.last_send(now) - now)
         self.tokens = min(self.burst, self.tokens + max(0.0, now - self.t) * rate)
         self.t = now
 
@@ -881,12 +899,25 @@ class QueryBudget:
         if self.limit <= 0:
             return True
         self._roll(now)
-        return self.used < self.limit and self.tokens >= 1.0
+        return self.used < self.usable and self.tokens >= 1.0
 
     def left(self, now) -> int:
-        """Queries left today, ignoring the burst limit."""
+        """Queries left to send today, ignoring the burst limit."""
         self._roll(now)
-        return self.limit - self.used
+        return max(0, self.usable - self.used)
+
+    def must_send_at(self, now) -> float:
+        """The latest the next request can go out for all of today's to fit in, MIN_GAP_S apart. inf if none are left."""
+        left = self.left(now) if self.limit > 0 else 0
+        return self.last_send(now) - MIN_GAP_S * (left - 1) if left else math.inf
+
+    def must_send(self, now) -> bool:
+        """Waiting any longer would leave some of today's quota unused."""
+        return now >= self.must_send_at(now)
+
+    def hold(self, now) -> bool:
+        """Only the day's last request is left, and it isn't time for it yet."""
+        return self.limit > 0 and self.left(now) == 1 and now < self.last_send(now)
 
     def spend(self, now):
         if self.limit <= 0:
@@ -898,9 +929,11 @@ class QueryBudget:
     def status(self, now):
         if self.limit <= 0:
             return f"{self.used} queries today (no daily limit)"
-        self._roll(now)
-        left = self.limit - self.used
-        return f"{self.used}/{self.limit} queries today, about 1 per {max(60.0, (self.day + 1) * 86400 - now) / max(left, 1):.0f} s from now"
+        left = self.left(now)
+        if not left:
+            return f"{self.used}/{self.limit} queries today, none left until 00:00 UTC"
+        gap = max(MIN_GAP_S, (self.last_send(now) - now) / left)
+        return f"{self.used}/{self.limit} queries today, about 1 per {gap:.0f} s from now"
 
     def to_json(self):
         return {"day": self.day, "used": self.used}
@@ -936,9 +969,8 @@ class TrafficCurve:
             s += d
         return total
 
-    def sqrt_until_midnight(self, t, step=300.0) -> float:
-        """The square root of traffic, summed over seconds from t to the end of its UTC day."""
-        end = (t // 86400 + 1) * 86400
+    def sqrt_until(self, t, end, step=300.0) -> float:
+        """The square root of traffic, summed over seconds from t to end."""
         total, s = 0.0, t
         while s < end:
             d = min(step, end - s)
@@ -1024,9 +1056,11 @@ class Forecaster:
         self.box_cand = Candidate("US", (BOX[0] + BOX[1]) / 2, (BOX[2] + BOX[3]) / 2)
         # the query circles (see circles.py); hub terminal areas each sit wholly inside one of them
         self.cands = [Candidate(k, la, lo) for k, (la, lo) in CIRCLES.items()]
-        self.rate = RateController(floor=min_interval)
+        self.rate = RateController(floor=max(MIN_GAP_S, min_interval))
         self.access = api_access(clock)
         self.api = self.access[0]              # the one in use
+        self.last_request = -math.inf          # when the last request to adsb.lol went out, whatever it was
+        self.request_log = ""                  # file that keeps it across restarts, set by run()
         self.demand_path = DEMAND_PATH         # "" = poll everywhere, as before demand weighting
         self.demand: dict = {}
         self._demand_warned = False
@@ -1079,6 +1113,40 @@ class Forecaster:
         if api is not self.api:
             logging.warning("adsb.lol: now using %s (%s)", api.name, api.budget.status(now))
             self.api = api
+
+    def can_request(self, now) -> bool:
+        """At least MIN_GAP_S since the last request."""
+        if self.last_request > now:                # the clock was set back: count the gap from here
+            self.last_request = now
+        return now - self.last_request >= MIN_GAP_S
+
+    def _count_request(self):
+        """Call right before every request to adsb.lol. The file is written first, so a crash can't forget it."""
+        t = self.clock()
+        self.budget.spend(t)
+        self.last_request = t
+        if self.request_log:
+            try:
+                self._write(self.request_log, {"t": t, "budgets": {a.name: a.budget.to_json() for a in self.access}})
+            except OSError as e:
+                logging.warning("could not write %s: %s", self.request_log, e)
+
+    def load_request_log(self, path):
+        """Resume the gap and today's counts. With no usable file, assume a request went out just now."""
+        self.request_log, self.last_request = path, self.clock()
+        try:
+            with open(path) as f:
+                d = json.load(f)
+            t = float(d["t"])
+            for a in self.access:
+                b = (d.get("budgets") or {}).get(a.name) or {}
+                if int(b.get("day", -1)) == a.budget.day:
+                    a.budget.used = max(a.budget.used, int(b.get("used", 0)))
+            self.last_request = t
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            logging.warning("could not read %s (%s)", path, e)
 
     def _fetch_http(self, lat, lon):
         return self._get(API_URL.format(lat=lat, lon=lon, r=RADIUS_NM), 15)
@@ -1189,10 +1257,13 @@ class Forecaster:
         return lat, lon, alt
 
     # -- scheduling
-    def choose_query(self, now: float):
+    def choose_query(self, now: float, anywhere=False):
+        """The circle to query now, or None. anywhere: also those nobody is looking at."""
+        demand = {} if anywhere else self.demand
+        by_demand = bool(self.demand_path) and not anywhere
         # Circles that may be queried now: viewed recently (when demand weighting is on) and not just polled.
         # Checked first, because scoring every aircraft is expensive and there is often nothing to score for.
-        if not any((not self.demand_path or c.name in self.demand) and now - c.last_attempt >= MIN_REVISIT_S
+        if not any((not by_demand or c.name in demand) and now - c.last_attempt >= MIN_REVISIT_S
                    for c in self.cands):
             return None
         trs = list(self.tracks.values())
@@ -1216,10 +1287,10 @@ class Forecaster:
         expected = np.array([c.expected if c.expected >= 0 else 300.0 for c in self.cands])
         gain = gain + (np.maximum(expected - inside, 0) + rates * since) * lost_var
         gain = gain * (1 + 1e-6 * np.random.rand(len(gain)))
-        if self.demand_path:
+        if by_demand:
             # Only where people are looking, however much a query elsewhere would help the forecasts.
-            w = np.array([self.demand.get(c.name, 0.0) for c in self.cands])
-            gain = np.where(np.array([c.name in self.demand for c in self.cands]), gain * (1.0 + np.log1p(w)), -np.inf)
+            w = np.array([demand.get(c.name, 0.0) for c in self.cands])
+            gain = np.where(np.array([c.name in demand for c in self.cands]), gain * (1.0 + np.log1p(w)), -np.inf)
         recent = np.array([now - c.last_attempt < MIN_REVISIT_S for c in self.cands])
         gain[recent] = -np.inf
         if not np.isfinite(gain).any():
@@ -1686,19 +1757,31 @@ class Forecaster:
         the summed age is least. With n aircraft ageing, a gap of d seconds collects n d^2 / 2 age-seconds;
         the best gaps under a fixed number of queries all collect the same amount, so queries come in
         proportion to the square root of n."""
-        left = self.budget.left(now) if self.budget.limit > 0 else 86400 / BOX_MIN_S
+        end = self.budget.last_send(now)
+        if self.budget.limit <= 0:
+            left = (end - now) / BOX_MIN_S
+        else:
+            left = self.budget.left(now)
         if left <= 0:
             return math.inf
-        return (self.traffic.sqrt_until_midnight(now) / left) ** 2 / 2
+        # Counted from the last answer, where the current gap began (or from midnight, if that was yesterday).
+        start = now if self.box_last is None else min(now, max(self.box_last, now // 86400 * 86400))
+        return (self.traffic.sqrt_until(start, end) / left) ** 2 / 2
 
     def box_interval(self, now) -> float:
         """Expected seconds between box queries now, for logs: the gap whose age-seconds reach the threshold."""
         if self.box_every_s > 0:
-            return self.box_every_s
+            return max(MIN_GAP_S, self.box_every_s)
         th = self.age_threshold(now)
         if not math.isfinite(th):
             return (now // 86400 + 1) * 86400 - now
-        return min(BOX_MAX_S, max(BOX_MIN_S, math.sqrt(2 * th / self.traffic.at(now))))
+        return max(BOX_MIN_S, min(self._box_max(now), math.sqrt(2 * th / self.traffic.at(now))))
+
+    def _box_max(self, now) -> float:
+        """BOX_MAX_S, unless today's queries can't cover the rest of the day at that spacing."""
+        if self.budget.limit > 0 and self.budget.left(now) * BOX_MAX_S < self.budget.last_send(now) - now:
+            return math.inf
+        return BOX_MAX_S
 
     def box_due(self, now) -> bool:
         if self.box_last is None:
@@ -1708,9 +1791,17 @@ class Forecaster:
             return since >= self.box_every_s
         if since < BOX_MIN_S:
             return False
-        if since >= BOX_MAX_S:
+        if since >= self._box_max(now):
             return True
         return self.age_area >= self.age_threshold(now)
+
+    def must_send(self, now) -> bool:
+        """Today's quota only gets used up if a query goes out now, even with nobody looking."""
+        return not (self.box_mode(now) and self.box_every_s > 0) and self.budget.must_send(now)
+
+    def next_deadline(self, now) -> float:
+        """The moment a query that can't wait goes out, so the loop wakes for it exactly."""
+        return max(self.budget.must_send_at(now), self.last_request + MIN_GAP_S)
 
     def _add_age(self, now):
         """Adds the age-seconds since the last check (trapezoids between checks)."""
@@ -1754,14 +1845,17 @@ class Forecaster:
         if self.box_mode(now):
             self._box_step(now)
             return
-        if not self.budget.available(now):
+        must = self.must_send(now)
+        if not self.can_request(now) or self.budget.hold(now) or not (must or self.budget.available(now)):
             return
         self.refresh_demand(now)
         cand = self.choose_query(now)
+        if cand is None and must:
+            cand = self.choose_query(now, anywhere=True)
         if cand is None:
             return
         cand.last_attempt = now
-        self.budget.spend(now)
+        self._count_request()
         qlat, qlon = self.jitter(cand.lat, cand.lon)
         ok = False
         try:
@@ -1783,12 +1877,18 @@ class Forecaster:
             return
         if self.box_last is not None:
             self._add_age(now)
-        if now < self.box_next or not self.box_due(now):
+        if not self.can_request(now):
             return
+        must = self.must_send(now)
+        if not must:
+            if self.box_every_s <= 0 and self.budget.hold(now):
+                return
+            if now < self.box_next or not self.box_due(now):
+                return
         self.refresh_demand(now)
-        if self.demand_path and not self.demand:   # nobody is looking
+        if self.demand_path and not self.demand and not must:   # nobody is looking, and no query would go to waste
             return
-        self.budget.spend(now)
+        self._count_request()
         self.box_next = now + self.box_interval(now)   # a failed query is retried after a normal gap, not at once
         ok = False
         try:
@@ -1859,7 +1959,7 @@ class Forecaster:
                 "mode": "box" if box else "circles",
                 "every_s": round(self.box_interval(now)) if box else round(self.rate.interval, 1),
                 "position_age_s": round(self.age_sum / len(self.box_seen), 1) if box and self.box_seen else None,
-                "watched": bool(self.demand) or not self.demand_path,
+                "watched": bool(self.demand) or not self.demand_path or self.must_send(now),
             },
             "error_model": err,
             "ab": {k: {"route_nm": round(math.sqrt(r), 3), "dr_nm": round(math.sqrt(d), 3), "n": n,
@@ -1918,6 +2018,7 @@ class Forecaster:
                 if cs and self.clock() - seen <= CALL_HEX_MAX_AGE_S and seen > self.call_hex.get(cs, (None, 0))[1]:
                     self.call_hex[cs] = (hx, seen)
             self.bootstrap(out_path)
+        self.load_request_log(REQUEST_LOG)                 # even with --fresh: the 20 s and the quota still hold
         import signal
         signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
         try:
@@ -1964,6 +2065,8 @@ class Forecaster:
                 if self.swim is not None:
                     logging.info(self.swim.status())
             next_t = max(next_t + self.next_wait(), now)       # never burst to catch up
+            if now < (d := self.next_deadline(now)) < next_t:
+                next_t = d
             time.sleep(max(0.0, next_t - self.clock()))
 
 
@@ -1977,7 +2080,7 @@ if __name__ == "__main__":
     ap.add_argument("--info", default="aircraft_info.json", help="per-aircraft details file (keyed by hex)")
     ap.add_argument("--lead", type=float, default=0.0, help="report positions this many seconds ahead")
     ap.add_argument("--min-interval", type=float, default=MIN_INTERVAL_S,
-                    help="fastest allowed polling interval in seconds (default %(default)s)")
+                    help="fastest allowed interval between circle queries in seconds, at least 20 (default %(default)s)")
     ap.add_argument("--jitter-nm", type=float, default=QUERY_JITTER_NM,
                     help="std dev (NM) of random noise added to each query point, 0 = off (default %(default)s)")
     ap.add_argument("--time-jitter", type=float, default=TIME_JITTER,

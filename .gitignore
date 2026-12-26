@@ -7,6 +7,7 @@ positions.json
 public_positions.json
 feed.json
 demand.json
+last_request.json
 aircraft_info.json
 aircraft_db.sqlite*
 swim_plans.json

@@ -128,6 +128,18 @@ Only the sample is skipped: the aircraft stays in the feed with its new position
 samples per phase. Aircraft that report no speed get it from their last two fixes, or keep their last known
 speed when those are under 5 s apart, out of order or would mean more than 700 knots.
 
+### Two aircraft under one address
+
+FAA data sometimes gives two flights the same ICAO address, or two aircraft the same callsign (`TFC`), and one
+track would jump between them. A radar fix that the tracked aircraft couldn't have reached at 700 knots, with 30 NM
+to spare (`SAME_PLANE_NM`) because some FAA positions are late, belongs to another aircraft. Whichever has the better
+claim keeps the address: first the one broadcasting it on ADS-B, then one whose callsign is that airframe's
+registration, then one whose flight plan has that airframe's type. The other is tracked by callsign, without the
+address and the registration that came with it. If the address is on the LADD list, both stay hidden.
+
+Every aircraft has an `id` made of its ICAO address, registration and type (`a1b2c3-N301DN-A321`). Registration and
+type are mostly looked up by address, so they can't separate two aircraft by themselves: the check above does.
+
 ### What a radar fix is worth
 
 When a SWIM radar fix arrives within 5 s of an ADS-B fix for the same aircraft, the forecaster measures how

@@ -109,6 +109,8 @@ GS_LIMITS = {
 }
 GS_LIMIT_BY_TYPE = {t: kt for kt, types in GS_LIMITS.values() for t in types.split()}
 GS_LIMIT_BY_CATEGORY = {"A7": 220.0, "B1": 200.0, "B4": 200.0}   # type unknown: helicopter, glider, ultralight
+SAME_PLANE_NM = 30.0           # two fixes this much further apart than MAX_GS_KT covers are two aircraft; generous,
+                               # because some FAA positions are a minute or more older than they say
 MIN_SPEED_GAP_S = 5.0          # fixes closer together than this can't tell how fast an aircraft is going
 LANDED_GRACE_S = 120.0         # keep an aircraft this long after its forecast landing (same as feed_server.py)
 LOST_LOW_S = 90.0              # last seen this low next to an airport: assume it landed after this long
@@ -204,7 +206,7 @@ def bearing(lat1, lon1, lat2, lon2):
 # ----------------------------------------------------------------------------- tracks
 @dataclass
 class Track:
-    hex: str                   # ICAO hex, or "~CALLSIGN" for SWIM-only flights
+    hex: str                   # ICAO hex, or "~CALLSIGN" for SWIM-only flights ("~CALLSIGN#2" for a second one)
     t: float
     lat: float
     lon: float
@@ -225,6 +227,7 @@ class Track:
     land: tuple = None         # touchdown (lat, lon, elevation) when lined up with a runway; reached at 'end'
     dep: str = ""              # airports of the flight it is on, from its FAA flight plan ("" if unknown)
     arr: str = ""
+    claimed: str = ""          # ICAO hex the FAA gives it, when another aircraft turned out to have that hex
     hist: list = None          # past states (one per HIST_EVERY_S) used to score long-horizon forecasts
 
 
@@ -731,6 +734,14 @@ def speed_between(old, t, lat, lon):
     return min(old.gs, MAX_GS_KT)
 
 
+def same_plane(tr, t, lat, lon):
+    """Whether one aircraft could have been at both the track's last fix and this one."""
+    if abs(lat - tr.lat) < 0.3 and abs(lon - tr.lon) < 0.3:      # nearly always, and much quicker: within 26 NM
+        return True
+    reach = MAX_GS_KT * abs(t - tr.t) / 3600.0 + SAME_PLANE_NM
+    return float(haversine_nm(tr.lat, tr.lon, lat, lon)) <= reach
+
+
 # ----------------------------------------------------------------------------- aircraft info
 class AircraftInfo:
     """Per-aircraft details keyed by ICAO hex, merged from every API response."""
@@ -1123,6 +1134,7 @@ class Forecaster:
         self._demand_warned = False
         self.info = AircraftInfo()
         self.swim = swim                       # swim_ingest.SwimFusion or None
+        self.uids: dict[str, str] = {}         # track key -> its ICAO-registration-type identifier (see uid)
         self.call_hex: dict[str, tuple] = {}   # callsign -> (hex, time), learned from ADS-B
         self.db = None                         # AircraftDB, set by run()
         self.runways = Runways(swim.cfg["nasr_dir"] if swim is not None else "nasr")
@@ -1144,11 +1156,20 @@ class Forecaster:
         """What we know about the airframe: live ADS-B details, then the aircraft database, then the flight plan."""
         inf = self.info.get(tr.hex)
         swim_only = tr.hex.startswith("~")
-        rec = self.db.by_hex(tr.hex) if self.db is not None and not swim_only else None
+        rec = None
+        if self.db is not None:
+            if not swim_only:
+                rec = self.db.by_hex(tr.hex)
+            elif N_NUMBER.fullmatch(tr.flight):                # the callsign is the registration
+                rec = self.db.by_reg(tr.flight)
         out = dict(inf)
         if rec:
             out["r"], out["t"] = inf.get("r") or rec["r"], inf.get("t") or rec["t"]
             out["dbFlags"] = int(inf.get("dbFlags") or 0) | rec["dbFlags"]
+        if tr.claimed:                       # it may be the aircraft with that hex after all: keep it hidden if that one is
+            claimed = (self.db.by_hex(tr.claimed) if self.db is not None else None) or {}
+            out["dbFlags"] = int(out.get("dbFlags") or 0) | (
+                (int(claimed.get("dbFlags") or 0) | int(self.info.get(tr.claimed).get("dbFlags") or 0)) & 8)
         out["known"] = bool(rec or inf.get("r") or inf.get("t"))
         if not out.get("t") and self.swim is not None:
             fp = self.swim.plan_for(None if swim_only else tr.hex, tr.flight)
@@ -1158,6 +1179,62 @@ class Forecaster:
             for k in ("squawk", "emergency"):
                 out.pop(k, None)
         return out
+
+    def uid(self, tr: Track, ident: dict) -> str:
+        """Identifier made of the ICAO address, registration and type: "a1b2c3-N301DN-A321", with "?" for what
+        isn't known. An aircraft without an address of its own has its callsign there ("~WJA2963-?-B38M").
+        It stays as first given for as long as the aircraft is tracked, whatever is learned later."""
+        u = self.uids.get(tr.hex)
+        if u is None:
+            reg = (ident.get("r") or "").replace("-", "").upper()
+            u = self.uids[tr.hex] = f"{tr.hex}-{reg or '?'}-{ident.get('t') or '?'}"
+        return u
+
+    # -- two aircraft under one ICAO address
+    def _claim(self, hx, flight, src) -> int:
+        """How well an aircraft's own details back its claim to an ICAO address: 3 = it broadcasts it itself,
+        2 = its callsign is that airframe's registration, 1 = its flight plan has that airframe's type."""
+        if src == "adsb":
+            return 3
+        rec = (self.db.by_hex(hx) if self.db is not None else None) or self.info.get(hx)
+        if flight and flight == (rec.get("r") or "").replace("-", "").upper():
+            return 2
+        actype = getattr(self.swim.plan_for(None, flight), "actype", "") if self.swim is not None else ""
+        return 1 if actype and actype == rec.get("t") else 0
+
+    def _own_key(self, flight, t, lat, lon):
+        """Key for an aircraft tracked by callsign: "~TFC", or "~TFC#2" when "~TFC" is somewhere else."""
+        key, k = "~" + flight, 1
+        while key in self.tracks and not same_plane(self.tracks[key], t, lat, lon):
+            k += 1
+            key = f"~{flight}#{k}"
+        return key
+
+    def _evict(self, hx):
+        """Move the track at an ICAO address to a key of its own: the address is another aircraft's."""
+        old = self.tracks.pop(hx)
+        old.hex, old.claimed = self._own_key(old.flight or hx, old.t, old.lat, old.lon), hx
+        old.__dict__.pop("_feed", None)
+        self.tracks[old.hex] = old
+        self.uids.pop(hx, None)
+
+    def _radar_key(self, fp, now):
+        """(track key, ICAO address it claims but that is another aircraft's, or "") for a radar position."""
+        t, lat, lon = fp.pos_t, fp.pos_lat, fp.pos_lon
+        hx = fp.hex or self.hex_for(fp.callsign, now)
+        if not hx:
+            return self._own_key(fp.callsign, t, lat, lon), ""
+        old = self.tracks.get(hx)
+        if old is None or same_plane(old, t, lat, lon):
+            return hx, ""
+        if self._claim(hx, fp.callsign, "swim") > self._claim(hx, old.flight, old.src):
+            self._evict(hx)
+            return hx, ""
+        by_call = self.hex_for(fp.callsign, now)           # the address its callsign was last seen with on ADS-B
+        other = self.tracks.get(by_call) if by_call != hx else None
+        if other is not None and same_plane(other, t, lat, lon):
+            return by_call, ""
+        return self._own_key(fp.callsign, t, lat, lon), hx
 
     def max_gs(self, hx, flight="") -> float:
         """The fastest this aircraft could cover the ground (kt), from its type: see GS_LIMITS."""
@@ -1414,14 +1491,17 @@ class Forecaster:
             batch.clear()
 
         for fp in self.swim.store.recent_positions(now):
-            hx = fp.hex or self.hex_for(fp.callsign, now)
-            key = hx if hx else "~" + fp.callsign
-            if key in batch:                               # two callsigns for one aircraft: finish the first one
+            if batch and (fp.hex or self.hex_for(fp.callsign, now)) in batch:
+                flush()                                    # two callsigns for one address: finish the first one
+            key, claimed = self._radar_key(fp, now)
+            if key in batch:
                 flush()
             old = self.tracks.get(key)
-            if hx:
-                anon = self.tracks.pop("~" + fp.callsign, None)     # same flight, tracked before we knew its address
-                old = old or anon
+            if not key.startswith("~"):
+                anon = self.tracks.get("~" + fp.callsign)  # same flight, tracked before we knew its address
+                if anon is not None and same_plane(anon, fp.pos_t, fp.pos_lat, fp.pos_lon):
+                    del self.tracks[anon.hex]
+                    old = old or anon
             if old is not None and old.src == "adsb" and not old.on_ground and abs(fp.pos_t - old.t) <= RadarModel.PAIR_S:
                 # the same aircraft seen by radar and ADS-B at nearly the same moment: how far off is radar?
                 d = fp.pos_t - old.t
@@ -1439,7 +1519,7 @@ class Forecaster:
             vr = self._swim_vr(old, fp)
             tr = Track(key, fp.pos_t, fp.pos_lat, fp.pos_lon, alt, gs, trk, 0.0, vr, 0.0,
                        float(fp.assigned_alt) if fp.assigned_alt else float("nan"), False,
-                       fp.callsign, last_query_t=now, src="swim")
+                       fp.callsign, last_query_t=now, src="swim", claimed=claimed)
             batch[key] = (tr, self._attach_plan(tr), old)
             n += 1
         flush()
@@ -1530,13 +1610,19 @@ class Forecaster:
             flight = (a.get("flight") or "").strip().upper()
             if hx and flight:
                 self.call_hex[flight] = (hx, t_now)
-                self.tracks.pop("~" + flight, None)        # SWIM-only placeholder now seen on ADS-B
             lat, lon = a.get("lat"), a.get("lon")
             seen_pos = a.get("seen_pos")
+            if hx and flight:
+                anon = self.tracks.get("~" + flight)       # SWIM-only placeholder now seen on ADS-B
+                if anon is not None and (lat is None or lon is None or same_plane(anon, t_now - float(seen_pos or 0), lat, lon)):
+                    del self.tracks[anon.hex]
             if not hx or lat is None or lon is None or seen_pos is None or seen_pos > MAX_POS_AGE_S:
                 continue
             t_fix = t_now - float(seen_pos)
             old = self.tracks.get(hx)
+            if old is not None and old.src == "swim" and not same_plane(old, t_fix, lat, lon):
+                self._evict(hx)                            # radar put another aircraft under this one's address
+                old = None
             # ADS-B is more accurate than radar-derived SWIM positions: it replaces a SWIM fix
             # unless that fix is newer by more than radar's equivalent age.
             if old is not None and (t_fix <= old.t + 0.5 if old.src == "adsb" else t_fix < old.t - self.radar_age(old.phase)):
@@ -1584,6 +1670,8 @@ class Forecaster:
     def expire(self, now):
         for hx in [h for h, t in self.tracks.items() if now - t.t > MAX_STALE_S or now > t.end + LANDED_GRACE_S]:
             del self.tracks[hx]
+        for k in [k for k in self.uids if k not in self.tracks]:
+            del self.uids[k]
 
     # -- reporting
     def snapshot(self, now, lead_s: float = 0.0):
@@ -1599,7 +1687,7 @@ class Forecaster:
             if ag > MAX_STALE_S or t > x.end + LANDED_GRACE_S:
                 continue
             inf = self.identity(x)
-            out.append({"hex": None if x.hex.startswith("~") else x.hex, "flight": x.flight,
+            out.append({"id": self.uid(x, inf), "hex": None if x.hex.startswith("~") else x.hex, "flight": x.flight,
                         "type": inf.get("t"), "reg": inf.get("r"), "squawk": inf.get("squawk"),
                         "flags": AircraftInfo.flag_names(inf.get("dbFlags")), "known": inf["known"],
                         "lat": round(float(la), 5), "lon": round(float(lo), 5),
@@ -1607,7 +1695,7 @@ class Forecaster:
                         "phase": x.phase, "age_s": round(float(ag), 1), "sigma_nm": round(float(s), 2),
                         "route_following": self.has_faa_path(x), "forecast": self.has_faa_path(x),
                         "source": x.src,
-                        "fix": {"key": x.hex, "t": x.t, "lat": x.lat, "lon": x.lon, "alt": x.alt, "gs": x.gs,
+                        "fix": {"key": x.hex, "claimed": x.claimed, "t": x.t, "lat": x.lat, "lon": x.lon, "alt": x.alt, "gs": x.gs,
                                 "trk": x.trk, "turn": x.turn, "vr": x.vr, "accel": x.accel,
                                 "sel_alt": None if math.isnan(x.sel_alt) else x.sel_alt,
                                 "on_ground": x.on_ground, "src": x.src}})
@@ -1656,6 +1744,7 @@ class Forecaster:
                 rec = {"reg": inf.get("r"), "flight": tr.flight, "flags": flags, "known": inf["known"]}
                 fc = self.has_faa_path(tr)
                 m = None if self.blocked(rec) else {
+                    "id": self.uid(tr, inf),
                     "hex": None if tr.hex.startswith("~") else tr.hex,
                     "flight": tr.flight or None, "r": inf.get("r"), "t": inf.get("t"), "desc": inf.get("desc"),
                     "ownOp": inf.get("ownOp"), "squawk": inf.get("squawk"), "category": inf.get("category"),
@@ -1763,7 +1852,10 @@ class Forecaster:
                     tr = Track(fx.get("key") or a["hex"], float(fx["t"]), fx["lat"], fx["lon"], fx["alt"], fx["gs"],
                                fx["trk"], fx.get("turn", 0.0), fx.get("vr", 0.0), fx.get("accel", 0.0),
                                float("nan") if fx.get("sel_alt") is None else fx["sel_alt"],
-                               bool(fx.get("on_ground", False)), a.get("flight") or "", src=fx.get("src", "adsb"))
+                               bool(fx.get("on_ground", False)), a.get("flight") or "", src=fx.get("src", "adsb"),
+                               claimed=fx.get("claimed") or "")
+                    if a.get("id"):
+                        self.uids[tr.hex] = a["id"]
                 else:
                     tr = Track(a["hex"], gen, a["lat"], a["lon"], a.get("alt_ft", 0), a.get("gs_kt", 0),
                                a.get("track", 0), flight=a.get("flight") or "", on_ground=a.get("phase") == "ground")

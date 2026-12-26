@@ -240,7 +240,7 @@ def build(feed: Feed, sel, lead, want_path, center=None):
             fc = bool(feed.fc[i])
             # observed aircraft: seen_pos is the true age of the position now (lead doesn't move them)
             seen = float(feed.age[i] + max(dt if fc else t0 - feed.gen, 0))
-            rec = {"hex": m.get("hex"), "type": "forecast" if fc else "observed", "flight": m.get("flight"),
+            rec = {"id": m.get("id"), "hex": m.get("hex"), "type": "forecast" if fc else "observed", "flight": m.get("flight"),
                    "r": m.get("r"), "t": m.get("t"), "desc": m.get("desc"), "ownOp": m.get("ownOp"),
                    "squawk": m.get("squawk"), "category": m.get("category"), "emergency": m.get("emergency"),
                    "lat": round(float(lat[i]), 5), "lon": round(float(lon[i]), 5),

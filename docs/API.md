@@ -364,7 +364,9 @@ accounts or tracking, a small [proof-of-work step](proof-of-work.md) is being co
   web server holds it briefly in memory to apply the rate limit.
 - To decide where to look for aircraft, the server keeps the name of a circle 500 nm across and a time. It never keeps coordinates.
 - For the status page, the server counts how many requests of each type (point, hex, clouds and so on) arrive each hour, for 24 hours.
-  That's all it keeps about them: no time finer than the hour, no location, address or anything else.
+  That's all it keeps about them: no time finer than the hour, no location, address or anything else. See exactly what it collects, live,
+  at [ads-b.arkturis.com/status](https://ads-b.arkturis.com/status) (also at [msclo.arkturis.com/status](https://msclo.arkturis.com/status)),
+  and the raw data at [ads-b.arkturis.com/v2/status](https://ads-b.arkturis.com/v2/status).
 - No cookies, accounts, analytics or history. Each new set of forecasts overwrites the last.
 - Your requests aren't passed on to adsb.lol, the FAA or the National Weather Service.
 - Aircraft on the FAA's **LADD** list, whose owners asked not to be shown publicly, are left out of everything.

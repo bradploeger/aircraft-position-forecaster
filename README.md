@@ -7,7 +7,8 @@ through `https://ads-b.arkturis.com`.
 | File | What it does |
 |---|---|
 | `adsb_forecaster.py` | Polls the whole lower 48 from adsb.lol in one request, evenly through the day (250 NM circles as a fallback), tracks every aircraft, forecasts paths from FAA route data, detects landings, filters LADD aircraft, writes `feed.npz` (numpy arrays) every 5 s |
-| `swim_ingest.py` | FAA SWIM (SCDS) ingest: SFDPS and TFMS flight plans, routes, assigned altitudes and radar positions; NASR fix/airway lookup; IndustryLADD list |
+| `swim_ingest.py` | FAA SWIM (SCDS) ingest: SFDPS and TFMS flight plans, routes, assigned altitudes and radar positions; NASR fix/airway lookup |
+| `ladd.py` | Drops aircraft on the FAA's LADD list from the FAA data as it arrives, with a log. Run it on its own to see the figures |
 | `status.py` | The status page for the forecaster and MSCLO, served by `feed_server.py` at `/status` |
 | `circles.py` | The 21 query circles, the 19 hub terminal areas, and the demand file shared by the other two |
 | `feed_server.py` | HTTP API over `feed.npz`, in the adsb.lol v2 format (`/v2/point/...`, `/v2/box/...`, `/v2/all`, `/v2/hex/...`, `/health`; `?path=1`, `?lead=`) |
@@ -35,7 +36,8 @@ Data the repo doesn't include (it's large or updated monthly):
 
 - **`nasr/`**: the FAA 28-day NASR subscription, CSV edition, unzipped. Used for route expansion and runway
   ends (landing detection). Replace every 28 days.
-- **`industry_ladd.txt`**: the FAA IndustryLADD list. Update within five business days of each monthly release.
+- **`industry_ladd.txt`**: the FAA IndustryLADD list. Update within five business days of each monthly release
+  ([below](#ladd-aircraft)). A new one is picked up within a minute, without a restart. Never commit it.
 - **`aircraft_db.sqlite`** is downloaded automatically (tar1090-db) and refreshed weekly.
 
 Run with `python3 adsb_forecaster.py` and `python3 feed_server.py --feed feed.npz --port 8090`
@@ -244,6 +246,28 @@ pass `/status` through to `feed_server.py`.
 Request coordinates are rounded to 0.1° and nothing writes an access log, so no user location finer than
 0.1° is stored. `demand.json` holds only circle names and times. LADD aircraft are removed from every public output.
 Cloud reports and radar are downloaded for the whole country at once, so the weather service can't tell where anyone is looking.
+
+## LADD aircraft
+
+Aircraft on the FAA's LADD list (do not display) are dropped from the FAA data as it arrives, before anything about them is
+forecast or saved. Everything from SWIM goes through one function, `FlightPlanStore.upsert`, which asks `ladd.LaddGate` first.
+A flight is dropped when its call sign, registration or ICAO address is on the FAA's list (which can hold call signs as well as
+registrations) or has a LADD flag in the community aircraft database or adsb.lol's data. Some FAA messages have only a call sign,
+such as `EJA123`: those are dropped once ADS-B, or another FAA message, has shown a listed aircraft using it. Until then nothing in
+them says whose they are.
+
+It fails closed. All FAA data is dropped unread, and forecasts stop, while the list is more than 45 days old, has fewer than 1,000
+registrations (cut short, or a sign-in page saved by mistake), or has gone missing. Before the list has been installed for the first
+time, the community flags are used on their own; put `LADD_REQUIRED=1` in `/etc/adsb-forecaster.env` to keep FAA data off until then.
+The age is the file's modification time.
+
+`python3 ladd.py` shows the figures and the log:
+
+- `ladd_log.jsonl` has a line an hour with how many FAA flight messages were checked and dropped, which list was in use (its
+  checksum and date), and how many listed aircraft an hourly search of the FAA side found, which should always be 0. It names no aircraft.
+- `ladd_stats.json` has the number of different listed aircraft dropped in the last 24 hours. Repeats are spotted with 24 hourly Bloom
+  filters, kept only in memory, each with its own random key and random noise in it, and thrown away after 24 hours. So nothing can say
+  which aircraft they were, and the count starts over after a restart.
 
 ## Data terms
 

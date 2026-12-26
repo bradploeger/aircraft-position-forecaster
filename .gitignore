@@ -18,7 +18,10 @@ backup_*/
 
 # Downloaded FAA data (see README)
 nasr/
-industry_ladd.txt
+industry_ladd*
+IndustryLADD*
+ladd_log.jsonl
+ladd_stats.json
 
 __pycache__/
 .venv/

@@ -51,6 +51,7 @@ Files
   swim_plans.json        flight plan cache (written by swim_ingest.py)
   last_request.json      when the last adsb.lol request went out and today's counts, written before each request
   demand.json            read only: which circles are being viewed (written by feed_server.py)
+  ladd_log.jsonl, ladd_stats.json   what was dropped from the FAA data because of the LADD list (see ladd.py)
   status.json            aircraft counts and queries over the last 24 hours, error model figures (written every
                          minute; feed_server.py shows it at /status)
 
@@ -67,6 +68,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from circles import HUB_CENTERS, TERMINAL_RADIUS_NM, CIRCLES, LAYOUT, read_demand
+from ladd import LaddGate
 
 try:
     import swim_ingest as swim_mod
@@ -1099,7 +1101,7 @@ class Candidate:
 
 
 class Forecaster:
-    def __init__(self, fetch=None, clock=time.time, swim=None, min_interval=MIN_INTERVAL_S, fetch_box=None):
+    def __init__(self, fetch=None, clock=time.time, swim=None, min_interval=MIN_INTERVAL_S, fetch_box=None, gate=None):
         self.tracks: dict[str, Track] = {}
         self.err = ErrorModel()
         self.radar = RadarModel()
@@ -1134,6 +1136,8 @@ class Forecaster:
         self._demand_warned = False
         self.info = AircraftInfo()
         self.swim = swim                       # swim_ingest.SwimFusion or None
+        self.gate = gate                       # ladd.LaddGate: which aircraft are listed, and keeps them out of the FAA data
+        self.gate_version = -1                 # its version when the tracks were last checked against it
         self.uids: dict[str, str] = {}         # track key -> its ICAO-registration-type identifier (see uid)
         self.call_hex: dict[str, tuple] = {}   # callsign -> (hex, time), learned from ADS-B
         self.db = None                         # AircraftDB, set by run()
@@ -1443,6 +1447,31 @@ class Forecaster:
             return None
         return self.cands[int(np.argmax(gain))]
 
+    # -- LADD
+    def _strip_listed(self):
+        """When another aircraft turns out to be listed, or FAA data has to stop being used: remove what FAA data
+        gave the tracks so far."""
+        gate = self.gate
+        if gate is None or gate.version == self.gate_version:
+            return
+        self.gate_version = gate.version
+        for key, tr in list(self.tracks.items()):
+            if gate.open and not gate.faa_listed(tr.hex, tr.flight):
+                continue
+            if tr.src == "swim":
+                del self.tracks[key]
+            elif tr.route is not None or tr.dep or tr.arr:
+                tr.route, tr.dep, tr.arr = None, "", ""
+                tr.phase = classify(tr)
+                tr.__dict__.pop("_feed", None)
+        self.to_learn = [(a, b) for a, b in self.to_learn if gate.open and not gate.faa_listed(b.hex, b.flight)]
+
+    def listed_with_faa_data(self) -> int:
+        """Listed aircraft with FAA data: 0 unless something is wrong. For the hourly check in ladd_log.jsonl."""
+        n = sum(1 for tr in self.tracks.values() if (tr.src == "swim" or tr.route is not None or tr.dep or tr.arr)
+                and self.gate.faa_listed(tr.hex, tr.flight))
+        return n + (self.swim.store.listed_count() if self.swim is not None else 0)
+
     # -- SWIM helpers
     def _attach_route(self, tr: Track):
         """Connect a new fix to its flight plan: route, assigned altitude and expected landing."""
@@ -1607,6 +1636,8 @@ class Forecaster:
             hx = a.get("hex")
             if hx:
                 self.info.update(hx, a, t_now)
+                if self.gate is not None:
+                    self.gate.saw_adsb(a, t_now)           # if it's listed: drops FAA data under its call sign
             flight = (a.get("flight") or "").strip().upper()
             if hx and flight:
                 self.call_hex[flight] = (hx, t_now)
@@ -1709,8 +1740,7 @@ class Forecaster:
         # Not in any aircraft list, so its LADD status can't be checked: show airline flights only.
         if not rec.get("known", True) and not AIRLINE_CALL.fullmatch((rec.get("flight") or "").strip()):
             return True
-        ladd = self.swim.ladd if self.swim is not None else None
-        return bool(ladd and ladd.blocked(rec.get("reg"), rec.get("flight")))
+        return bool(self.gate and self.gate.listed(rec.get("hex"), rec.get("reg"), rec.get("flight")))
 
     def public_snapshot(self, snap):
         pub = []
@@ -1729,7 +1759,7 @@ class Forecaster:
         30 min ahead. Returns (header with per-aircraft details, P[n, leads, 3] = lat/lon/alt, S[n, leads] = sigma NM)."""
         trs = []
         recs = []
-        ladd = self.swim.ladd if self.swim is not None else None
+        listing = self.gate.version if self.gate is not None else None
         for tr in self.tracks.values():
             if now - tr.t > MAX_STALE_S or now > tr.end + LANDED_GRACE_S:
                 continue
@@ -1738,10 +1768,10 @@ class Forecaster:
             # A track is replaced by a new object on every fix, so what's derived from it (identity, LADD
             # check, the details sent) is worked out once per fix, not once per feed.
             c = tr.__dict__.get("_feed")
-            if c is None or c[0] is not ladd:
+            if c is None or c[0] != listing:
                 inf = self.identity(tr)
                 flags = AircraftInfo.flag_names(inf.get("dbFlags"))
-                rec = {"reg": inf.get("r"), "flight": tr.flight, "flags": flags, "known": inf["known"]}
+                rec = {"hex": tr.hex, "reg": inf.get("r"), "flight": tr.flight, "flags": flags, "known": inf["known"]}
                 fc = self.has_faa_path(tr)
                 m = None if self.blocked(rec) else {
                     "id": self.uid(tr, inf),
@@ -1754,7 +1784,7 @@ class Forecaster:
                     "phase": tr.phase, "route": fc, "age": 0.0, "dep": tr.dep or None, "arr": tr.arr or None,
                     # fc: forecast along FAA route data. False: "p" holds the last real position at every lead.
                     "fc": fc, "arrive": None}
-                c = tr.__dict__["_feed"] = (ladd, m)
+                c = tr.__dict__["_feed"] = (listing, m)
             if c[1] is None:
                 continue
             trs.append(tr)
@@ -1862,6 +1892,8 @@ class Forecaster:
             except (KeyError, TypeError, ValueError):
                 continue
             if not tr.hex or now - tr.t > MAX_STALE_S or (tr.src == "swim" and (tr.alt > 60000 or abs(tr.vr) > MAX_VR_FPM)):
+                continue
+            if self.gate is not None and tr.src == "swim" and self.gate.faa_listed(tr.hex, tr.flight):
                 continue
             tr.vr = sane_vr(tr.vr)
             self._attach_route(tr)
@@ -2010,6 +2042,7 @@ class Forecaster:
         now = self.clock()
         self.expire(now)
         self.refresh_radar_ages(now)
+        self._strip_listed()
         self.merge_swim(now)
         self.select_access(now)
         if now < self.rate.pause_until:
@@ -2186,6 +2219,11 @@ class Forecaster:
         if bootstrap:
             self.info.load(info_path)
             self.info.trim(self.clock())
+            if self.gate is not None:                      # adsb.lol's LADD flags, and those aircraft's call signs
+                for hx, rec in self.info.db.items():
+                    fresh = self.clock() - rec.get("last_seen", 0) <= CALL_HEX_MAX_AGE_S
+                    self.gate.saw_adsb({"hex": hx, "r": rec.get("r"), "dbFlags": rec.get("dbFlags"),
+                                        "flight": rec.get("flight") if fresh else ""}, rec.get("last_seen", 0))
             for hx, rec in self.info.db.items():           # who flew which callsign in the last few hours
                 cs, seen = rec.get("flight"), rec.get("last_seen", 0)
                 if cs and self.clock() - seen <= CALL_HEX_MAX_AGE_S and seen > self.call_hex.get(cs, (None, 0))[1]:
@@ -2202,6 +2240,8 @@ class Forecaster:
             self.info.save(info_path)
             if self.swim is not None:
                 self.swim.stop()
+            if self.gate is not None:
+                self.gate.close()
 
     def _loop(self, out_path, lead_s, info_path, public_path, feed_path="feed.npz", status_path="status.json"):
         next_t = self.clock()
@@ -2228,6 +2268,8 @@ class Forecaster:
             self.db.housekeeping(now)
             if self.swim is not None:
                 self.swim.housekeeping(now)
+            if self.gate is not None:
+                self.gate.housekeeping(now, self.listed_with_faa_data)
             if now - last_log >= 600:
                 last_log = now
                 mode = f"whole country, now about every {self.box_interval(now):.0f} s, age sum {self.age_sum:.0f} s" if self.box_mode(now) else self.rate.status(now)
@@ -2237,6 +2279,9 @@ class Forecaster:
                 logging.info(self.radar.summary(self.err))
                 if self.swim is not None:
                     logging.info(self.swim.status())
+                if self.gate is not None:
+                    logging.info("LADD: %d aircraft dropped from the FAA data in the last %.0f h | FAA data %s: %s",
+                                 self.gate.dropped_24h(now), self.gate.planes.hours(now), "on" if self.gate.open else "OFF", self.gate.why)
             next_t = max(next_t + self.next_wait(), now)       # never burst to catch up
             if now < (d := self.next_deadline(now)) < next_t:
                 next_t = d
@@ -2276,15 +2321,16 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.WARNING if args.quiet else logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
     swim = None
+    gate = LaddGate(swim_mod.load_config()["ladd_file"]) if swim_mod is not None else LaddGate()
     if not args.no_swim and swim_mod is not None:
-        swim = swim_mod.SwimFusion()
+        swim = swim_mod.SwimFusion(gate=gate)
         try:
             swim.start()
         except Exception as e:
             logging.error("SWIM connection failed (%s); continuing with ADS-B only", e)
     elif swim_mod is None:
-        logging.warning("swim_ingest.py not found: SWIM features and IndustryLADD filtering disabled")
-    fc = Forecaster(swim=swim, min_interval=args.min_interval)
+        logging.warning("swim_ingest.py not found: SWIM features disabled")
+    fc = Forecaster(swim=swim, min_interval=args.min_interval, gate=gate)
     fc.query_jitter_nm, fc.time_jitter = max(0.0, args.jitter_nm), max(0.0, args.time_jitter)
     fc.budget.limit, fc.demand_path = max(0, args.daily_budget), args.demand
     fc.use_box, fc.box_every_s = not args.no_box, max(0.0, args.box_every)

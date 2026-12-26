@@ -77,7 +77,7 @@ All are `GET` and return JSON. A trailing slash is allowed.
 | `/v2/clouds/{lat}/{lon}/{nm}` | Airport cloud reports within `nm` (up to 100) of a point. See [Cloud reports](#cloud-reports) |
 | `/v2/storms/{lat}/{lon}/{nm}` | 3D weather radar around a point. See [3D weather radar](#3d-weather-radar) |
 | `/v2/storms/us` | The same for the whole lower 48, in coarser cells |
-| `/v2/temps/us` | Surface temperature for the whole lower 48 (0.2° cells), spread from airport reports every 30 minutes. Binary: one byte per cell, the temperature in °F plus `offset`, 0 for no data. See `temps.py` |
+| `/v2/maps/us/{name}` | National surface maps from airport reports, every 30 minutes: `temp`, `temp-elevation` (temperature at the ground's real elevation), `feels-like`, `dew-point`, `humidity` (%), `feel` (categories listed in the header), `hug` (the weather overall, 1 to 13, 13 perfect; words in the header), `pressure` (mb), `wind` (east and north components, kt), and `winds-aloft` (wind and temperature at seven levels from 2,500 to 38,600 ft, from the GFS model every 6 hours; per-plane `offset` and `scale`, see `aloft.py`). Binary: one byte per cell per plane, value = (byte − `offset`) × `scale`, 0 for no data. See `maps.py` |
 | `/v2/clouds/us` | 3D clouds, rain and snow for the whole lower 48. See [3D clouds](#3d-clouds) |
 | `/v2/clouds/3d/{lat}/{lon}/{nm}` | The same around a point |
 | `/v2/clouds/us/frames` | The last eight hours of national cloud pictures, and how the weather is moving. See [The loop](#the-loop) |
@@ -320,7 +320,7 @@ without asking the server at all:
 | `msclo/storms-us.bin.gz` | `/v2/storms/us` | `max-age=60` |
 | `msclo/clouds-us.bin.gz` | `/v2/clouds/us` | `max-age=60` |
 | `msclo/frames.json` | `/v2/clouds/us/frames` | `max-age=30` |
-| `msclo/temps-us.bin.gz` | `/v2/temps/us` | `max-age=300` |
+| `msclo/maps/{name}.bin.gz` | `/v2/maps/us/{name}` | `max-age=300` |
 | `msclo/frames/{id}.bin.gz` | `/v2/clouds/us/at/{id}` | `max-age=86400, immutable` |
 
 Arkturis's bucket is `https://arkturis-msclo.us-east-1.linodeobjects.com/`. The objects are stored gzipped with `Content-Encoding: gzip`, so

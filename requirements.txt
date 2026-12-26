@@ -3,6 +3,8 @@ numpy
 pillow
 # GOES satellite clouds (satclouds.py, goes.py, cloud3d.py); without it, everything else still works:
 h5py
+# Winds aloft from the GFS model (aloft.py), to read GRIB2; without it, everything else still works:
+eccodes
 # Optional, faster JSON for the state files (falls back to the standard library):
 orjson
 # Only needed for FAA SWIM:

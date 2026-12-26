@@ -184,6 +184,14 @@ The key needs read and write access to the bucket. The server turns on CORS for 
   behind, failing, idle when it's only built while someone is watching), data time and age, builds in the
   last 24 hours (counted from when `feed_server.py` started), size and notes.
 
+- **Requests**: a plain count of requests to `feed_server.py` per type, per hour, for the last 24 hours, with
+  a chart of traffic against MSCLO requests. Types: point, circle (`/v2/lat/.../dist`), box, all, hex, callsign
+  and registration for traffic; airport clouds, 3D clouds (whole country or near a point), the loop index and
+  pictures, radar (whole country or near a point) and maps for MSCLO; health, the status page and unknown
+  addresses. Only the type and the hour are kept, in `requests.json` beside `status.json`, so the counts
+  survive restarts. `/health` includes the 24-hour totals. Viewers that read MSCLO pictures from object
+  storage don't reach this server, so those reads aren't counted.
+
 The page is plain HTML and SVG with its stylesheet at `/status.css`, because MSCLO's Content-Security-Policy
 allows no inline styles or scripts. It shows nothing about any user. The nginx location blocks in `deploy/`
 pass `/status` through to `feed_server.py`.

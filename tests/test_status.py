@@ -1,5 +1,5 @@
 """The status page: what the forecaster records, how MSCLO products are judged, the page and its routes. No network."""
-import json, os, sys, tempfile, threading, unittest, urllib.request
+import json, os, sys, tempfile, threading, unittest, urllib.error, urllib.request
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace as NS
 
@@ -101,6 +101,62 @@ class Products(unittest.TestCase):
         self.assertEqual(rows["Winds aloft"]["state"], "ok")                # 11 h after the 06Z run
 
 
+class Requests(unittest.TestCase):
+    def test_counts_by_type_and_hour_for_a_day(self):
+        t = [NOW]
+        c = status.RequestCounter(clock=lambda: t[0])
+        for k in ("point", "point", "hex", "clouds-3d", "health"):
+            c.add(k)
+        t[0] += 3600
+        c.add("box")
+        d = c.doc()
+        self.assertEqual(d["day"], {"point": 2, "hex": 1, "clouds-3d": 1, "health": 1, "box": 1})
+        self.assertEqual(d["this_hour"], {"box": 1})
+        self.assertEqual(d["groups"], {"traffic": 4, "msclo": 1, "other": 1})
+        self.assertEqual(len(d["per_hour"]), 24)
+        t[0] += 86400
+        c.add("all")
+        self.assertEqual(c.doc()["day"], {"all": 1})                       # the day before is gone
+        self.assertEqual(len(c.hours), 1)
+
+    def test_saved_and_loaded(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "requests.json")
+            c = status.RequestCounter(path, clock=lambda: NOW)
+            c.add("reg"); c.save()
+            with open(path) as f:
+                self.assertEqual(json.load(f), {str(int(NOW // 3600) * 3600): {"reg": 1}})   # nothing but counts
+            c2 = status.RequestCounter(path, clock=lambda: NOW).load()
+            self.assertEqual(c2.doc()["day"], {"reg": 1})
+            self.assertEqual(status.RequestCounter(path, clock=lambda: NOW + 2 * 86400).load().doc()["day"], {})
+
+    def test_request_types(self):
+        import feed_server
+        def kind(path):
+            for rx, k in feed_server.ROUTES:
+                m = rx.match(path)
+                if m:
+                    return feed_server.request_type(k, path, m)
+        self.assertEqual(kind("/v2/point/40.6/-73.8/45"), "point")
+        self.assertEqual(kind("/v2/lat/40.6/lon/-73.8/dist/45"), "circle")
+        self.assertEqual(kind("/v2/box/40/41/-74/-73"), "box")
+        self.assertEqual(kind("/v2/all"), "all")
+        self.assertEqual(kind("/v2/hex/abc123"), "hex")
+        self.assertEqual(kind("/v2/callsign/JBU1"), "callsign")
+        self.assertEqual(kind("/v2/reg/N123"), "reg")
+        self.assertEqual(kind("/v2/clouds/40.6/-73.8/70"), "clouds")
+        self.assertEqual(kind("/v2/clouds/us"), "clouds-us")
+        self.assertEqual(kind("/v2/clouds/3d/40.6/-73.8/100"), "clouds-3d")
+        self.assertEqual(kind("/v2/clouds/us/frames"), "frames")
+        self.assertEqual(kind("/v2/clouds/us/at/20261225T1931Z"), "frame")
+        self.assertEqual(kind("/v2/storms/us"), "storms-us")
+        self.assertEqual(kind("/v2/storms/40.6/-73.8/100"), "storms")
+        self.assertEqual(kind("/v2/maps/us/temp"), "maps")
+        self.assertEqual(kind("/status.css"), "status")
+        for k in status.TRAFFIC_TYPES + status.MSCLO_TYPES + status.OTHER_TYPES:
+            self.assertIn(k, status.TYPE_NAMES)
+
+
 class Page(unittest.TestCase):
     def doc(self):
         fc = af.Forecaster(clock=lambda: NOW)
@@ -117,6 +173,7 @@ class Page(unittest.TestCase):
         self.assertIn("1 failed", page)
         self.assertIn("&lt;Radar&gt;", page)                               # escaped
         self.assertIn("a &amp; b", page)
+        self.assertIn("Requests, last 24 hours", status.render(dict(self.doc(), requests=status.RequestCounter(clock=lambda: NOW).doc())))
         for banned in ("<script", "style=", "<style"):                     # MSCLO's CSP allows neither
             self.assertNotIn(banned, page)
 
@@ -131,9 +188,11 @@ class Page(unittest.TestCase):
             with open(path, "w") as f:
                 json.dump(self.doc()["forecaster"], f)
             h = feed_server.Handler
+            h.cloud3d = h.storms = h.maps = h.aloft = h.clouds = h.sat = None   # other tests leave fakes here
             h.feed = feed_server.Feed(os.path.join(d, "feed.npz"))
             h.status_path = path
             h.watch = status.ProductWatch(status.msclo_products(h))
+            h.counter = status.RequestCounter()
             srv = ThreadingHTTPServer(("127.0.0.1", 0), h)
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             base = f"http://127.0.0.1:{srv.server_address[1]}"
@@ -143,8 +202,15 @@ class Page(unittest.TestCase):
                     self.assertIn(b"Forecaster and MSCLO status", r.read())
                 with urllib.request.urlopen(base + "/status.css") as r:
                     self.assertTrue(r.headers["Content-Type"].startswith("text/css"))
+                for path in ("/nowhere", "/v2/clouds/us", "/health"):
+                    try:
+                        urllib.request.urlopen(base + path).read()
+                    except urllib.error.HTTPError:
+                        pass
                 with urllib.request.urlopen(base + "/v2/status") as r:
                     doc = json.loads(r.read())
+                    self.assertEqual(doc["requests"]["day"],
+                                     {"status": 3, "unknown": 1, "clouds-us": 1, "health": 1})
                     self.assertEqual(doc["forecaster"]["aircraft"]["tracked"], 0)
                     self.assertIn("products", doc["msclo"])
             finally:

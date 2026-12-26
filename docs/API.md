@@ -82,8 +82,8 @@ All are `GET` and return JSON. A trailing slash is allowed.
 | `/v2/clouds/3d/{lat}/{lon}/{nm}` | The same around a point |
 | `/v2/clouds/us/frames` | The last eight hours of national cloud pictures, and how the weather is moving. See [The loop](#the-loop) |
 | `/v2/clouds/us/at/{id}` | One of those pictures |
-| `/health` | Whether the feed is fresh, and how many aircraft it holds |
-| `/v2/status` | The server's own status as JSON: aircraft counts over 24 hours, adsb.lol queries, the error model, and the state of each MSCLO product. `/status` shows it as a page |
+| `/health` | Whether the feed is fresh, how many aircraft it holds, and how many requests of each type the server answered in the last 24 hours |
+| `/v2/status` | The server's own status as JSON: aircraft counts over 24 hours, adsb.lol queries, the error model, and the state of each MSCLO product, and requests per type per hour. `/status` shows it as a page |
 
 - Latitude and longitude are decimal degrees; west and south are negative. Write them as plain numbers (`40.7`, not `4.07e1`).
 - **Locations are rounded to 0.1°** for [privacy](#privacy), and the radius is widened by 4.5 nm so nothing near you is missed. You can get
@@ -363,6 +363,10 @@ accounts or tracking, a small [proof-of-work step](proof-of-work.md) is being co
 - No access log is written, by this server or by the web server in front of it, and your IP address isn't passed on to this program. The
   web server holds it briefly in memory to apply the rate limit.
 - To decide where to look for aircraft, the server keeps the name of a circle 500 nm across and a time. It never keeps coordinates.
+- For the status page, the server counts how many requests of each type (point, hex, clouds and so on) arrive each hour, for 24 hours.
+  That's all it keeps about them: no time finer than the hour, no location, address or anything else. See exactly what it collects, live,
+  at [ads-b.arkturis.com/status](https://ads-b.arkturis.com/status) (also at [msclo.arkturis.com/status](https://msclo.arkturis.com/status)),
+  and the raw data at [ads-b.arkturis.com/v2/status](https://ads-b.arkturis.com/v2/status).
 - No cookies, accounts, analytics or history. Each new set of forecasts overwrites the last.
 - Your requests aren't passed on to adsb.lol, the FAA or the National Weather Service.
 - Aircraft on the FAA's **LADD** list, whose owners asked not to be shown publicly, are left out of everything.

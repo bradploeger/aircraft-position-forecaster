@@ -281,7 +281,8 @@ Cloud below the ground (in the mountains, the lowest band can be under the surfa
 are coarse (10 km, and a whole band's height), so treat the picture as a sketch of where cloud probably is, not an observation of each cell.
 
 Like the radar, the server builds the picture only while someone is asking for it. The first request usually gets `503` with `"loading": true`;
-ask again every few seconds. The server is moving to `https://msclo.arkturis.com`; until that name is live, use the base URL above.
+ask again every few seconds. MSCLO is also served under its own name, `https://msclo.arkturis.com`, which has the
+[full MSCLO API reference](https://msclo.arkturis.com/apidocs).
 
 An area's answer is only a piece of the national one (the cells from `north`, `west` onwards), so if you show several areas, fetch the
 national picture once and cut the areas out yourself.

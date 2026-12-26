@@ -41,7 +41,8 @@ Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
                                         every 6 hours: wind and temperature at seven levels, see aloft.py).
                                         503 until the first maps are built
   /health                               feed age and counts (for monitoring)
-  /status                               status page for the forecaster and MSCLO (HTML, see status.py); /v2/status
+  /status                               status page for the forecaster and MSCLO (HTML, see status.py), with a plain count
+                                        of requests per type per hour (no other detail, kept in requests.json); /v2/status
                                         the same as JSON
 Query parameters
   lead=SECONDS   positions this far ahead of now (0-900, default 0)
@@ -301,6 +302,19 @@ ROUTES = [
 ]
 
 
+def request_type(kind, path, m):
+    """The type a request is counted as on the status page: the endpoint, never anything in it."""
+    if kind == "point":
+        return "circle" if path.startswith("/v2/lat/") else "point"
+    if kind == "cloud3d":
+        return "clouds-3d" if m.groups() else "clouds-us"
+    if kind == "storms":
+        return "storms" if m.groups() else "storms-us"
+    if kind in ("statuspage", "statuscss"):
+        return "status"
+    return kind
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "TrafficFeed/1.0"
     feed: Feed = None
@@ -314,6 +328,7 @@ class Handler(BaseHTTPRequestHandler):
     publisher = None
     watch: status.ProductWatch = None
     status_path = None                      # status.json written by adsb_forecaster.py
+    counter: status.RequestCounter = None   # requests per type per hour, nothing else
     cache: dict = {}
     cache_lock = threading.Lock()
 
@@ -384,15 +399,18 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 break
         else:
+            self._count("unknown")
             return self._send(404, {"msg": "unknown endpoint; see https://github.com/bradploeger/aircraft-position-forecaster/blob/main/docs/API.md"})
 
+        self._count(request_type(kind, u.path, m))
         if kind in ("status", "statuspage", "statuscss"):
             return self._status(kind, feed)
         if kind == "health":
             age = time.time() - feed.gen if feed.gen else None
             return self._send(200 if age is not None and age < STALE_FAIL_S else 503,
                               {"aircraft": feed.n, "feed_age_s": None if age is None else round(age, 1),
-                               "leads": feed.leads.tolist()}, max_age=0)
+                               "leads": feed.leads.tolist(),
+                               "requests_24h": self.counter.doc()["day"] if self.counter else None}, max_age=0)
         if kind == "clouds":
             lat, lon, r = (float(x) for x in m.groups())
             if not (-90 <= lat <= 90 and -180 <= lon <= 180) or r <= 0:
@@ -513,10 +531,15 @@ class Handler(BaseHTTPRequestHandler):
         now = time.time()
         doc = status.status_doc(status.read_forecaster(self.status_path, now) if self.status_path else None,
                                 self.watch.doc() if self.watch else None, feed.n,
-                                now - feed.gen if feed.gen else None, now)
+                                now - feed.gen if feed.gen else None, now,
+                                self.counter.doc(now) if self.counter else None)
         if kind == "status":
             return self._send(200, doc, max_age=30)
         return self._text(status.render(doc), "text/html; charset=utf-8", 30)
+
+    def _count(self, kind):
+        if self.counter is not None:
+            self.counter.add(kind)
 
     def _text(self, text, ctype, max_age):
         body = text.encode()
@@ -613,6 +636,7 @@ def main():
         logging.warning("cloud3d: off, because h5py isn't installed (pip install -r requirements.txt)")
     Handler.status_path = args.status or os.path.join(os.path.dirname(os.path.abspath(args.feed)), "status.json")
     Handler.watch = status.ProductWatch(status.msclo_products(Handler)).start()
+    Handler.counter = status.RequestCounter(os.path.join(os.path.dirname(Handler.status_path), "requests.json")).load().start()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
     logging.info("traffic feed on http://%s:%d (feed: %s, %d aircraft)", args.host, args.port, args.feed,

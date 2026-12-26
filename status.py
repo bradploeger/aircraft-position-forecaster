@@ -3,6 +3,9 @@ The status page for the forecaster and MSCLO, served by feed_server.py at /statu
 
 - The forecaster's part comes from status.json, which adsb_forecaster.py writes every minute: aircraft tracked
   now and every 5 minutes over the last 24 hours, adsb.lol queries per hour, and its error model.
+- Requests: RequestCounter keeps a plain count of requests per type per hour for 24 hours (point, circle, box,
+  all, hex, callsign, reg for traffic; clouds, 3D clouds, radar, maps and the loop for MSCLO). Only the type
+  and the hour: no location, address, header or anything else about who asked. Saved to requests.json.
 - MSCLO's part comes from the products built inside feed_server.py (airport reports, satellite cloud layers,
   radar, 3D clouds and their loop, surface maps, winds aloft, object storage). ProductWatch looks at each
   every 30 s and counts a build whenever the product's data changes. Build counts start again when
@@ -20,6 +23,93 @@ WATCH_EVERY_S = 30
 KEEP_S = 86400
 PHASE_NAMES = {"ground": "On the ground", "cruise": "Cruise", "climb_desc": "Climbing or descending",
                "turning": "Turning", "terminal": "Near an airport", "route": "Following its route"}
+
+
+# ----------------------------------------------------------------------------- request counts
+TRAFFIC_TYPES = ("point", "circle", "box", "all", "hex", "callsign", "reg")
+MSCLO_TYPES = ("clouds", "clouds-us", "clouds-3d", "frames", "frame", "storms-us", "storms", "maps")
+OTHER_TYPES = ("health", "status", "unknown")
+TYPE_NAMES = {"point": "Point (/v2/point)", "circle": "Circle (/v2/lat/lon/dist)", "box": "Box", "all": "All aircraft",
+              "hex": "By hex", "callsign": "By callsign", "reg": "By registration",
+              "clouds": "Airport clouds near a point", "clouds-us": "3D clouds, whole country", "clouds-3d": "3D clouds near a point",
+              "frames": "Loop index", "frame": "Loop picture", "storms-us": "Radar, whole country", "storms": "Radar near a point",
+              "maps": "Surface maps and winds aloft", "health": "Health", "status": "Status page", "unknown": "Unknown address"}
+
+
+def group_of(kind):
+    return "traffic" if kind in TRAFFIC_TYPES else "msclo" if kind in MSCLO_TYPES else "other"
+
+
+class RequestCounter:
+    """A plain count of requests per type for each hour of the last 24. Nothing else is kept."""
+    SAVE_EVERY_S = 60
+
+    def __init__(self, path=None, clock=time.time):
+        self.path, self.clock = path, clock
+        self.hours: dict[int, dict[str, int]] = {}
+        self.lock = threading.Lock()
+        self.saved = 0.0
+
+    def add(self, kind):
+        now = self.clock()
+        h = int(now // 3600) * 3600
+        with self.lock:
+            counts = self.hours.setdefault(h, {})
+            counts[kind] = counts.get(kind, 0) + 1
+            for old in [k for k in self.hours if k <= h - KEEP_S]:
+                del self.hours[old]
+        if self.path and now - self.saved >= self.SAVE_EVERY_S:
+            self.save()
+
+    def doc(self, now=None):
+        now = self.clock() if now is None else now
+        h0 = int(now // 3600) * 3600 - 23 * 3600
+        with self.lock:
+            per_hour = [[h0 + 3600 * i, dict(self.hours.get(h0 + 3600 * i, {}))] for i in range(24)]
+        totals, last = {}, per_hour[-1][1]
+        for _, counts in per_hour:
+            for k, n in counts.items():
+                totals[k] = totals.get(k, 0) + n
+        groups = {g: sum(n for k, n in totals.items() if group_of(k) == g) for g in ("traffic", "msclo", "other")}
+        return {"per_hour": per_hour, "day": totals, "this_hour": last, "groups": groups}
+
+    def save(self):
+        self.saved = self.clock()
+        with self.lock:
+            doc = {str(k): v for k, v in self.hours.items()}
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(doc, f, separators=(",", ":"))
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+    def load(self):
+        try:
+            with open(self.path) as f:
+                doc = json.load(f)
+        except (OSError, ValueError, TypeError):
+            return self
+        now = self.clock()
+        with self.lock:
+            for k, v in doc.items():
+                try:
+                    h = int(k)
+                except ValueError:
+                    continue
+                if now - h < KEEP_S and isinstance(v, dict):
+                    self.hours[h] = {str(t): int(n) for t, n in v.items() if isinstance(n, int)}
+        return self
+
+    def run(self):
+        while True:
+            time.sleep(self.SAVE_EVERY_S)
+            self.save()
+
+    def start(self):
+        threading.Thread(target=self.run, daemon=True, name="request-counts").start()
+        return self
 
 
 # ----------------------------------------------------------------------------- MSCLO products
@@ -193,8 +283,8 @@ def read_forecaster(path, now=None):
     return doc
 
 
-def status_doc(forecaster, msclo, feed_n, feed_age_s, now=None):
-    return {"now": now or time.time(), "forecaster": forecaster, "msclo": msclo,
+def status_doc(forecaster, msclo, feed_n, feed_age_s, now=None, requests=None):
+    return {"now": now or time.time(), "forecaster": forecaster, "msclo": msclo, "requests": requests,
             "feed": {"aircraft": feed_n, "age_s": None if feed_age_s is None else round(feed_age_s, 1)}}
 
 
@@ -337,6 +427,61 @@ def queries_chart(per_hour):
             f'{_y_axis(top, step)}{"".join(ticks)}{"".join(bars)}</svg>')
 
 
+def requests_chart(per_hour):
+    """Stacked bars: traffic requests, and MSCLO requests above them, in each of the last 24 hours."""
+    tot = [(sum(n for k, n in c.items() if group_of(k) == "traffic"), sum(n for k, n in c.items() if group_of(k) == "msclo"))
+           for _, c in per_hour]
+    if not any(a + b for a, b in tot):
+        return '<p class="empty">No requests counted yet.</p>'
+    top, step = _nice(max(a + b for a, b in tot) * 1.05)
+    y = lambda v: H - B - v / top * (H - T - B)
+    slot = (W - L - R) / len(per_hour)
+    out, ticks = [], []
+
+    def seg(x, w, v0, v1, cls, rounded):
+        yb, yt = y(v0), y(v1)
+        if v0 > 0:
+            yb -= 1                                    # a 2 px surface gap between the two segments
+        if v1 > v0 and v0 > 0:
+            yt -= 1
+        if yb - yt < 0.5:
+            return ""
+        rr = min(4, w / 2, yb - yt) if rounded else 0
+        return (f'<path class="{cls}" d="M{x:.1f},{yb:.1f} V{yt + rr:.1f} Q{x:.1f},{yt:.1f} {x + rr:.1f},{yt:.1f} '
+                f'H{x + w - rr:.1f} Q{x + w:.1f},{yt:.1f} {x + w:.1f},{yt + rr:.1f} V{yb:.1f} Z"/>')
+
+    for i, ((t, _), (a, b)) in enumerate(zip(per_hour, tot)):
+        x, w = L + i * slot + 1, slot - 2
+        out.append(seg(x, w, 0, a, "s1", b == 0))
+        if b:
+            out.append(seg(x, w, a, a + b, "s2", True))
+        out.append(f'<g class="hit"><rect x="{x:.1f}" y="{T}" width="{w:.1f}" height="{H - T - B}"/>'
+                   f'<title>{_utc(t)}–{_utc(t + 3600)} UTC: {a:,} traffic, {b:,} MSCLO</title></g>')
+        if i % 3 == 0:
+            ticks.append(f'<text class="tick" x="{x + w / 2:.1f}" y="{H - B + 18}" text-anchor="middle">{_utc(t)}</text>')
+    return (f'<svg class="chart" viewBox="0 0 {W} {H}" role="img" aria-label="Requests per hour, last 24 hours">'
+            f'{_y_axis(top, step)}{"".join(ticks)}{"".join(out)}</svg>')
+
+
+def requests_section(r):
+    if not r:
+        return ""
+    rows = []
+    for title, types in (("Traffic", TRAFFIC_TYPES), ("MSCLO", MSCLO_TYPES), ("Other", OTHER_TYPES)):
+        rows.append(f'<tr class="grp"><th colspan="3">{title}</th></tr>')
+        for k in types:
+            rows.append(f'<tr><td>{_e(TYPE_NAMES[k])}</td><td class="num">{r["day"].get(k, 0):,}</td>'
+                        f'<td class="num">{r["this_hour"].get(k, 0):,}</td></tr>')
+    g = r["groups"]
+    return ('<section><h2>Requests, last 24 hours</h2>'
+            f'<p class="sub">{g["traffic"]:,} traffic and {g["msclo"]:,} MSCLO requests. Only the type of each request is counted, '
+            'by the hour: nothing about who asked or where. Times UTC.</p>'
+            '<div class="legend"><span class="key s1k"></span>Traffic<span class="key s2k"></span>MSCLO</div>'
+            f'{requests_chart(r["per_hour"])}'
+            '<table class="counts"><thead><tr><th>Request type</th><th class="num">Last 24 hours</th><th class="num">This hour</th></tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table></section>')
+
+
 def _tile(label, value, sub=""):
     return f'<div class="tile"><div class="tl">{_e(label)}</div><div class="tv">{_e(value)}</div><div class="ts">{_e(sub)}</div></div>'
 
@@ -416,6 +561,7 @@ def render(doc):
                      '<table><thead><tr><th>Flight phase</th><th class="num">1 min</th><th class="num">5 min</th><th class="num">10 min</th>'
                      f'<th class="num">15 min</th><th class="num">Radar error</th><th class="num">Radar worth</th></tr></thead><tbody>{"".join(rows)}</tbody></table>'
                      + (f'<ul class="ab">{"".join(ab)}</ul>' if ab else "") + '</section>')
+    parts.append(requests_section(doc.get("requests")))
     # --- MSCLO
     rows = []
     for p in m["products"]:
@@ -463,6 +609,7 @@ section{background:var(--surface-1);border:1px solid var(--border);border-radius
 .chart .s1{fill:var(--series-1)}.chart .s2{fill:var(--series-2)}
 .chart .gap{fill:none;stroke:var(--surface-1);stroke-width:2}
 .chart .bar{fill:var(--series-1)}
+.counts{margin-top:12px}.grp th{padding-top:12px;color:var(--text-primary);font-weight:600}
 .chart .hit rect{fill:transparent}.chart .hit line{stroke:var(--text-secondary);stroke-width:1;opacity:0}
 .chart .hit:hover rect{fill:var(--hover)}.chart .hit:hover line{opacity:1}
 .legend{font-size:12px;color:var(--text-secondary);margin:0 0 6px;display:flex;align-items:center;gap:6px}

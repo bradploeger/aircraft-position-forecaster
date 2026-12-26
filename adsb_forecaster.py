@@ -2,12 +2,20 @@
 """
 ADS-B position forecaster for the lower 48 (adsb.lol v2 API + optional FAA SWIM).
 
-- Polls adsb.lol 250 NM circles. The polling interval tunes itself (RateController):
+- Polls the whole lower 48 in one adsb.lol request (a box query on its re-api), timed to keep the sum of
+  position ages as low as the daily quota allows. A position's age counts from its last ADS-B fix, or from
+  its last radar fix plus the radar's equivalent age (RadarModel), since radar is worth less; between fixes it is a flight-plan or
+  dead-reckoning projection. The next query goes out once the age summed over aircraft and over time since
+  the last one (age-seconds) reaches a threshold, which works out to querying in proportion to the square
+  root of traffic; the threshold is set from TrafficCurve so the day's quota lasts the day. adsb.lol doesn't document
+  the box query, so if it stops being accepted the forecaster falls back to the circles below for an
+  hour, then tries the box again. --no-box keeps to the circles.
+- Otherwise polls adsb.lol 250 NM circles. The polling interval tunes itself (RateController):
   it speeds up slowly while requests succeed, backs off on HTTP 429, remembers the
   interval that triggered the 429, and only re-probes faster after a hold period that
   doubles each time the same limit is hit, so 429s become rare once the limit is found.
   Never queries the same circle more than once per 20 s.
-- Only polls circles people are looking at: feed_server.py records the circle of each
+- Only polls when people are looking, and only circles they are looking at: feed_server.py records the circle of each
   traffic request in demand.json, and a circle with no request in 15 minutes is skipped
   however stale its traffic is. Among the rest, picks the circle whose refresh removes the
   most forecast uncertainty, weighted by how much it is being viewed.
@@ -21,6 +29,9 @@ ADS-B position forecaster for the lower 48 (adsb.lol v2 API + optional FAA SWIM)
     * A/B-tests route-following against dead reckoning on live data and automatically
       stops using route-following for any class of traffic where it is worse.
 - Learns error-vs-age curves per flight phase from re-observations.
+- Learns how far SWIM radar fixes are from ADS-B fixes of the same aircraft at the same moment, and so
+  how old an ADS-B fix would have to be to be as wrong as a fresh radar fix (RadarModel). A radar fix is
+  treated as an ADS-B fix that much older, both when choosing between them and when timing queries.
 - Forecasts are kept for up to MAX_STALE_S (15 min).
 - What gets published (feed.npz, public_positions.json) follows one rule: an aircraft gets a
   forecast position and path only when it has FAA data (a SWIM flight-plan route it is
@@ -59,6 +70,18 @@ except ImportError:          # SWIM module optional
 
 # ----------------------------------------------------------------------------- config
 API_URL = "https://api.adsb.lol/v2/lat/{lat:.4f}/lon/{lon:.4f}/dist/{r}"
+BOX_URL = "https://api.adsb.lol/re-api/?box={s},{n},{w},{e}&jv2"   # undocumented, but answers like the v2 API
+BOX = (24.0, 50.0, -125.0, -66.0)      # south, north, west, east: the lower 48
+BOX_RETRY_S = 3600.0                   # once the box query isn't accepted, poll circles this long before trying it again
+BOX_TIMEOUT_S = 40.0                   # the whole country is about 3.7 MB (570 KB compressed)
+BOX_GONE_CODES = (400, 403, 404, 405, 410)
+BOX_MIN_S, BOX_MAX_S = 30.0, 900.0     # box queries never closer together or further apart than this
+# Aircraft flying over the lower 48 by UTC hour, relative: the starting guess for TrafficCurve, from the
+# server's daily traffic. Lowest around 10 UTC (5 am Eastern), a broad peak from mid-morning Eastern to evening Pacific.
+TRAFFIC_PRIOR = (5.5, 5.0, 4.5, 4.0, 3.3, 2.5, 1.8, 1.3, 1.0, 0.9, 0.9, 1.1,
+                 2.0, 3.0, 4.2, 5.2, 5.8, 6.0, 6.0, 6.0, 6.0, 6.0, 5.9, 5.7)
+TRAFFIC_LEARN = 0.01                   # each box answer moves its hour of the curve this far toward what it saw
+BOX_CHECK_S = 1.0                      # how often the age sum is added up while waiting for the next box query
 AIRCRAFT_DB_URL = "https://github.com/wiedehopf/tar1090-db/raw/refs/heads/csv/aircraft.csv.gz"
 CALL_HEX_MAX_AGE_S = 3 * 3600  # callsigns are reused: forget which aircraft flew one after this long
 MAX_VR_FPM = 10000.0           # faster climbs or descents than this are data errors
@@ -95,7 +118,7 @@ MAX_STALE_S = 15 * 60
 PATH_MAX_S = FEED_LEADS[-1]    # forecast paths for display run this far ahead, whatever the age of the last fix
 MAX_POS_AGE_S = 60
 OBSERVED_MAX_S = 120.0         # aircraft without FAA route data: published at their last real position for this long
-SWIM_PREFER_S = 15.0
+SWIM_PREFER_S = 15.0           # radar fix counted as an ADS-B fix this much older, until RadarModel has learned better
 HIST_EVERY_S = 60.0            # keep one past state per minute for forecast scoring           # use a SWIM radar position over ADS-B only if this much newer
 EARTH_NM = 3440.065
 
@@ -352,6 +375,60 @@ class ErrorModel:
         for k, v in (d.get("ab") or {}).items():
             if k in self.ab and len(v) == 3:
                 self.ab[k] = [float(v[0]), float(v[1]), int(v[2])]
+
+
+class RadarModel:
+    """How far SWIM radar fixes are from the truth, per flight phase, measured against ADS-B fixes of the
+    same aircraft taken at nearly the same moment (ADS-B position is accurate to tens of metres). Turned
+    into an equivalent age: how old an ADS-B fix would be, by ErrorModel's error-vs-age curve, to be as
+    wrong as a fresh radar fix."""
+    PAIR_S = 5.0               # radar and ADS-B fixes this close in time are compared
+    MAX_ERR_NM = 3.0           # further apart than this is more likely two aircraft than radar error
+    MIN_SAMPLES = 100
+    MAX_AGE_S = 120.0          # never counts a radar fix as worse than an ADS-B fix this old
+
+    def __init__(self):
+        self.mse = {p: 0.0 for p in PHASES}
+        self.n = {p: 0 for p in PHASES}
+
+    def update(self, phase, err_nm):
+        if err_nm > self.MAX_ERR_NM:
+            return
+        self.n[phase] += 1
+        w = max(1.0 / self.n[phase], 0.002)
+        self.mse[phase] += w * (err_nm ** 2 - self.mse[phase])
+
+    def variance(self, phase):
+        """Radar error variance (NM^2) for the phase, or for all phases together, or None if too few."""
+        if self.n[phase] >= self.MIN_SAMPLES:
+            return self.mse[phase]
+        total = sum(self.n.values())
+        if total >= self.MIN_SAMPLES:
+            return sum(self.mse[p] * self.n[p] for p in PHASES) / total
+        return None
+
+    def equivalent_age(self, phase, err: "ErrorModel") -> float:
+        v = self.variance(phase)
+        if v is None:
+            return SWIM_PREFER_S
+        # ADS-B error by age, compared as RMS error (in NM), which grows about steadily with age
+        ys = np.sqrt(np.concatenate([[0.0], err.curve(phase)]))
+        xs = np.concatenate([[0.0], (np.arange(err.NBINS) + 0.5) * err.BIN_S])
+        keep = np.concatenate([[True], np.diff(ys) > 0])               # np.interp needs rising values
+        return float(min(self.MAX_AGE_S, np.interp(math.sqrt(v), ys[keep], xs[keep])))
+
+    def summary(self, err):
+        rows = [f"{p} {math.sqrt(self.mse[p]):.2f}nm (n={self.n[p]}) = ADS-B {self.equivalent_age(p, err):.0f}s old"
+                for p in PHASES if self.n[p]]
+        return "radar vs ADS-B: " + (", ".join(rows) or "no pairs yet")
+
+    def to_json(self):
+        return {"mse": self.mse, "n": self.n}
+
+    def from_json(self, d):
+        for p in PHASES:
+            if p in (d.get("n") or {}):
+                self.mse[p], self.n[p] = float(d["mse"][p]), int(d["n"][p])
 
 
 # ----------------------------------------------------------------------------- aircraft database
@@ -801,6 +878,11 @@ class QueryBudget:
         self._roll(now)
         return self.used < self.limit and self.tokens >= 1.0
 
+    def left(self, now) -> int:
+        """Queries left today, ignoring the burst limit."""
+        self._roll(now)
+        return self.limit - self.used
+
     def spend(self, now):
         if self.limit <= 0:
             return
@@ -821,6 +903,62 @@ class QueryBudget:
     def from_json(self, d):
         if int(d.get("day", -1)) == self.day:
             self.used = int(d.get("used", 0))
+
+
+class TrafficCurve:
+    """How fast the age sum grows at each time of the UTC day (in aircraft: each one whose position a box
+    query would refresh adds one second of age per second), learned between whole-country answers.
+
+    Starts as TRAFFIC_PRIOR, scaled to the first measurement; each one then nudges its own hour. Read between
+    hour centres by straight lines, so query spacing changes smoothly."""
+
+    def __init__(self):
+        self.w = [float(v) for v in TRAFFIC_PRIOR]
+        self.calibrated = False
+
+    def at(self, t) -> float:
+        x = (t % 86400) / 3600 - 0.5
+        i = math.floor(x); f = x - i
+        return self.w[i % 24] * (1 - f) + self.w[(i + 1) % 24] * f
+
+    def until_midnight(self, t, step=300.0) -> float:
+        """Traffic summed (aircraft x seconds) from t to the end of its UTC day."""
+        end = (t // 86400 + 1) * 86400
+        total, s = 0.0, t
+        while s < end:
+            d = min(step, end - s)
+            total += self.at(s + d / 2) * d
+            s += d
+        return total
+
+    def sqrt_until_midnight(self, t, step=300.0) -> float:
+        """The square root of traffic, summed over seconds from t to the end of its UTC day."""
+        end = (t // 86400 + 1) * 86400
+        total, s = 0.0, t
+        while s < end:
+            d = min(step, end - s)
+            total += math.sqrt(self.at(s + d / 2)) * d
+            s += d
+        return total
+
+    def learn(self, t, n):
+        if n <= 0:
+            return
+        if not self.calibrated:
+            k = n / self.at(t)
+            self.w = [v * k for v in self.w]
+            self.calibrated = True
+            return
+        h = int(t % 86400 // 3600)
+        self.w[h] += TRAFFIC_LEARN * (n - self.w[h])
+
+    def to_json(self):
+        return {"w": [round(v, 1) for v in self.w], "calibrated": self.calibrated}
+
+    def from_json(self, d):
+        w = d.get("w")
+        if isinstance(w, list) and len(w) == 24 and all(isinstance(v, (int, float)) and v > 0 for v in w):
+            self.w, self.calibrated = [float(v) for v in w], bool(d.get("calibrated"))
 
 
 @dataclass
@@ -856,12 +994,27 @@ class Candidate:
 
 
 class Forecaster:
-    def __init__(self, fetch=None, clock=time.time, swim=None, min_interval=MIN_INTERVAL_S):
+    def __init__(self, fetch=None, clock=time.time, swim=None, min_interval=MIN_INTERVAL_S, fetch_box=None):
         self.tracks: dict[str, Track] = {}
         self.err = ErrorModel()
+        self.radar = RadarModel()
+        self.radar_ages = {p: SWIM_PREFER_S for p in PHASES}   # RadarModel.equivalent_age, refreshed each minute
+        self.radar_ages_t = -1e9
         self.to_learn, self.learn_since = [], 0.0      # (past state, new fix) pairs waiting to be scored
         self.clock = clock
         self.fetch = fetch or self._fetch_http
+        self.fetch_box = fetch_box or self._fetch_box_http
+        self.use_box = True                    # poll the lower 48 in one request (see BOX_URL)
+        self.box_every_s = 0.0                 # 0 = spread the current key's daily quota evenly over the day
+        self.box_next = 0.0                    # when the next box query is due
+        self.box_off_until = 0.0               # box query not accepted: circles until then
+        self.traffic = TrafficCurve()
+        self.box_last = None                   # when the last box answer came, and the aircraft in it
+        self.box_seen: set = set()
+        self.age_area = 0.0                    # age-seconds summed since the last box answer
+        self.age_t = 0.0                       # ... up to this time
+        self.age_sum = 0.0                     # ... where the age sum then was
+        self.box_cand = Candidate("US", (BOX[0] + BOX[1]) / 2, (BOX[2] + BOX[3]) / 2)
         # the query circles (see circles.py); hub terminal areas each sit wholly inside one of them
         self.cands = [Candidate(k, la, lo) for k, (la, lo) in CIRCLES.items()]
         self.rate = RateController(floor=min_interval)
@@ -921,12 +1074,18 @@ class Forecaster:
             self.api = api
 
     def _fetch_http(self, lat, lon):
-        url = API_URL.format(lat=lat, lon=lon, r=RADIUS_NM)
+        return self._get(API_URL.format(lat=lat, lon=lon, r=RADIUS_NM), 15)
+
+    def _fetch_box_http(self):
+        s, n, w, e = BOX
+        return self._get(BOX_URL.format(s=s, n=n, w=w, e=e), BOX_TIMEOUT_S)
+
+    def _get(self, url, timeout):
         headers = {"User-Agent": USER_AGENT, "Accept": "application/json", "Accept-Encoding": "gzip"}
         if self.api.key:
             headers["x-api-key"] = self.api.key
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             body = r.read()
             if (r.headers.get("Content-Encoding") or "").lower() == "gzip":
                 body = gzip.decompress(body)
@@ -1116,7 +1275,12 @@ class Forecaster:
             if hx:
                 anon = self.tracks.pop("~" + fp.callsign, None)     # same flight, tracked before we knew its address
                 old = old or anon
-            if old is not None and fp.pos_t <= old.t + (SWIM_PREFER_S if old.src == "adsb" else 1):
+            if old is not None and old.src == "adsb" and not old.on_ground and abs(fp.pos_t - old.t) <= RadarModel.PAIR_S:
+                # the same aircraft seen by radar and ADS-B at nearly the same moment: how far off is radar?
+                d = fp.pos_t - old.t
+                plat, plon, _ = destination(old.lat, old.lon, old.trk, old.gs * d / 3600)
+                self.radar.update(old.phase, float(haversine_nm(plat, plon, fp.pos_lat, fp.pos_lon)))
+            if old is not None and fp.pos_t <= old.t + (self.radar_age(old.phase) if old.src == "adsb" else 1):
                 continue                                   # keep the (more accurate) ADS-B fix
             trk = fp.pos_trk
             if trk is None and old is not None and fp.pos_t - old.t > 5:
@@ -1216,8 +1380,8 @@ class Forecaster:
             t_fix = t_now - float(seen_pos)
             old = self.tracks.get(hx)
             # ADS-B is more accurate than radar-derived SWIM positions: it replaces a SWIM fix
-            # unless that fix is more than SWIM_PREFER_S newer.
-            if old is not None and (t_fix <= old.t + 0.5 if old.src == "adsb" else t_fix < old.t - SWIM_PREFER_S):
+            # unless that fix is newer by more than radar's equivalent age.
+            if old is not None and (t_fix <= old.t + 0.5 if old.src == "adsb" else t_fix < old.t - self.radar_age(old.phase)):
                 old.last_query_t = t_now
                 continue
             alt_raw = a.get("alt_baro", a.get("alt_geom"))
@@ -1418,7 +1582,8 @@ class Forecaster:
                                for c in self.cands},
                 "error_model": self.err.to_json(),
                 "rate": self.rate.to_json(), "budget": self.access[0].budget.to_json(),
-                "other_budgets": {a.name: a.budget.to_json() for a in self.access[1:]}}
+                "other_budgets": {a.name: a.budget.to_json() for a in self.access[1:]},
+                "traffic": self.traffic.to_json(), "radar": self.radar.to_json()}
 
     def bootstrap(self, path):
         try:
@@ -1471,6 +1636,9 @@ class Forecaster:
             self.access[0].budget.from_json(st["budget"])
         for a in self.access[1:]:
             a.budget.from_json((st.get("other_budgets") or {}).get(a.name) or {})
+        self.traffic.from_json(st.get("traffic") or {})
+        self.radar.from_json(st.get("radar") or {})
+        self.radar_ages_t = -1e9
         logging.info("bootstrapped %d tracks from %s (file %.0f s old)", n, path, now - gen)
         return n
 
@@ -1485,8 +1653,69 @@ class Forecaster:
         de = max(-2.5 * sd, min(2.5 * sd, random.gauss(0, sd)))
         return lat + dn / 60.0, lon + de / (60.0 * max(math.cos(math.radians(lat)), 0.2))
 
+    def radar_age(self, phase) -> float:
+        """A radar fix counts as an ADS-B fix this many seconds older (learned; SWIM_PREFER_S until then)."""
+        return self.radar_ages.get(phase, SWIM_PREFER_S)
+
+    def refresh_radar_ages(self, now):
+        if now - self.radar_ages_t >= 60:
+            self.radar_ages = {p: self.radar.equivalent_age(p, self.err) for p in PHASES}
+            self.radar_ages_t = now
+
+    def position_age(self, tr: Track, now) -> float:
+        """How old an aircraft's position is, counting a radar fix as an older ADS-B fix (radar_age)."""
+        return min(now - tr.t + (self.radar_age(tr.phase) if tr.src == "swim" else 0.0), MAX_STALE_S)
+
+    def age_sum_now(self, now) -> float:
+        """Summed position age of the aircraft a box query would refresh: those in the last answer."""
+        tracks = self.tracks
+        return sum(self.position_age(tr, now) for hx in self.box_seen if (tr := tracks.get(hx)) is not None)
+
+    def age_threshold(self, now) -> float:
+        """Age-seconds to wait for before the next query, so that today's remaining quota lasts the day and
+        the summed age is least. With n aircraft ageing, a gap of d seconds collects n d^2 / 2 age-seconds;
+        the best gaps under a fixed number of queries all collect the same amount, so queries come in
+        proportion to the square root of n."""
+        left = self.budget.left(now) if self.budget.limit > 0 else 86400 / BOX_MIN_S
+        if left <= 0:
+            return math.inf
+        return (self.traffic.sqrt_until_midnight(now) / left) ** 2 / 2
+
+    def box_interval(self, now) -> float:
+        """Expected seconds between box queries now, for logs: the gap whose age-seconds reach the threshold."""
+        if self.box_every_s > 0:
+            return self.box_every_s
+        th = self.age_threshold(now)
+        if not math.isfinite(th):
+            return (now // 86400 + 1) * 86400 - now
+        return min(BOX_MAX_S, max(BOX_MIN_S, math.sqrt(2 * th / self.traffic.at(now))))
+
+    def box_due(self, now) -> bool:
+        if self.box_last is None:
+            return True
+        since = now - self.box_last
+        if self.box_every_s > 0:
+            return since >= self.box_every_s
+        if since < BOX_MIN_S:
+            return False
+        if since >= BOX_MAX_S:
+            return True
+        return self.age_area >= self.age_threshold(now)
+
+    def _add_age(self, now):
+        """Adds the age-seconds since the last check (trapezoids between checks)."""
+        a = self.age_sum_now(now)
+        self.age_area += (a + self.age_sum) / 2 * max(0.0, now - self.age_t)
+        self.age_sum, self.age_t = a, now
+
+    def box_mode(self, now) -> bool:
+        return self.use_box and now >= self.box_off_until
+
     def next_wait(self):
         """Interval to the next query with Gaussian timing noise (never below half of it)."""
+        now = self.clock()
+        if self.box_mode(now):                 # check the age sum often enough to send the box query on time
+            return BOX_CHECK_S
         if self.time_jitter <= 0:
             return self.rate.interval
         return self.rate.interval * max(0.5, 1.0 + random.gauss(0, self.time_jitter))
@@ -1507,9 +1736,15 @@ class Forecaster:
     def step(self):
         now = self.clock()
         self.expire(now)
+        self.refresh_radar_ages(now)
         self.merge_swim(now)
         self.select_access(now)
-        if now < self.rate.pause_until or not self.budget.available(now):
+        if now < self.rate.pause_until:
+            return
+        if self.box_mode(now):
+            self._box_step(now)
+            return
+        if not self.budget.available(now):
             return
         self.refresh_demand(now)
         cand = self.choose_query(now)
@@ -1524,26 +1759,80 @@ class Forecaster:
             self.rate.ok(now)
             logging.debug("query %-4s: %4d ac, %3d new | tracking %5d", cand.name, n, new, len(self.tracks))
         except urllib.error.HTTPError as e:
-            if e.code == 429:
-                ra = e.headers.get("Retry-After") if e.headers else None
-                try:
-                    ra = float(ra) if ra else None
-                except ValueError:
-                    ra = None
-                self.rate.throttled(now, ra)
-                logging.warning("429 from adsb.lol -> %s", self.rate.status(now))
-            elif e.code == 401:                            # key rejected: use the next one for a while
-                self.api.rejected_until = now + KEY_RETRY_S
-                logging.warning("adsb.lol rejected %s, trying it again in %.0f min", self.api.name, KEY_RETRY_S / 60)
-                if self.api is self.access[-1]:            # nothing left to fall back to
-                    self.rate.pause_until = now + KEY_RETRY_S
-            elif e.code >= 500:
-                self.rate.server_error(now)
-                logging.warning("HTTP %s from adsb.lol, pausing 30 s", e.code)
-            else:
-                logging.warning("HTTP %s from adsb.lol for %s", e.code, cand.name)
+            self._http_error(e, now, cand.name)
         except Exception as e:
             logging.warning("query %s failed: %s", cand.name, e)
+
+    def _box_step(self, now):
+        """One query for the whole lower 48, when it is due."""
+        # Not budget.available(): its burst limit would flatten the busy hours to the day's average.
+        if self.budget.limit > 0 and self.budget.left(now) <= 0:
+            return
+        if self.box_last is not None:
+            self._add_age(now)
+        if now < self.box_next or not self.box_due(now):
+            return
+        self.refresh_demand(now)
+        if self.demand_path and not self.demand:   # nobody is looking
+            return
+        self.budget.spend(now)
+        self.box_next = now + self.box_interval(now)   # a failed query is retried after a normal gap, not at once
+        try:
+            data = self.fetch_box()
+            if not isinstance(data, dict) or not isinstance(data.get("ac"), list):
+                raise ValueError("no aircraft list in the answer")
+            n, new = self.ingest(self.box_cand, data, now)
+            self._box_circles(data["ac"], now)
+            if self.box_last is not None and BOX_MIN_S <= now - self.box_last <= BOX_MAX_S:
+                gap = now - self.box_last          # the age sum grew by about n_eff a second over the gap
+                self.traffic.learn(now - gap / 2, 2 * self.age_area / gap ** 2)
+            self.box_seen = {a["hex"] for a in data["ac"] if a.get("hex") and a.get("lat") is not None}
+            self.box_last, self.age_t, self.age_area = now, now, 0.0
+            self.age_sum = self.age_sum_now(now)
+            self.box_next = 0.0
+            self.rate.ok(now)
+            logging.debug("query US  : %4d ac, %3d new | tracking %5d", n, new, len(self.tracks))
+        except urllib.error.HTTPError as e:
+            if e.code in BOX_GONE_CODES:
+                self._box_gone(now, f"HTTP {e.code}")
+            else:
+                self._http_error(e, now, "US")
+        except ValueError as e:                    # includes an answer that isn't JSON
+            self._box_gone(now, str(e))
+        except Exception as e:
+            logging.warning("box query failed: %s", e)
+
+    def _box_gone(self, now, why):
+        self.box_off_until = now + BOX_RETRY_S
+        logging.warning("adsb.lol box query not accepted (%s): polling circles for %.0f min", why, BOX_RETRY_S / 60)
+
+    def _box_circles(self, ac, now):
+        """Each circle has just been seen in full: so the circle scheduler, if it takes over, starts from here."""
+        pts = np.array([(a["lat"], a["lon"]) for a in ac if a.get("lat") is not None and a.get("lon") is not None])
+        for c in self.cands:
+            k = int((haversine_nm(pts[:, 0], pts[:, 1], c.lat, c.lon) <= RADIUS_NM).sum()) if len(pts) else 0
+            c.expected = k if c.expected < 0 else c.expected + 0.5 * (k - c.expected)
+            c.last_t = now
+
+    def _http_error(self, e, now, what):
+        if e.code == 429:
+            ra = e.headers.get("Retry-After") if e.headers else None
+            try:
+                ra = float(ra) if ra else None
+            except ValueError:
+                ra = None
+            self.rate.throttled(now, ra)
+            logging.warning("429 from adsb.lol -> %s", self.rate.status(now))
+        elif e.code == 401:                            # key rejected: use the next one for a while
+            self.api.rejected_until = now + KEY_RETRY_S
+            logging.warning("adsb.lol rejected %s, trying it again in %.0f min", self.api.name, KEY_RETRY_S / 60)
+            if self.api is self.access[-1]:            # nothing left to fall back to
+                self.rate.pause_until = now + KEY_RETRY_S
+        elif e.code >= 500:
+            self.rate.server_error(now)
+            logging.warning("HTTP %s from adsb.lol, pausing 30 s", e.code)
+        else:
+            logging.warning("HTTP %s from adsb.lol for %s", e.code, what)
 
     def _write(self, path, doc):
         tmp = path + ".tmp"
@@ -1598,9 +1887,11 @@ class Forecaster:
                 self.swim.housekeeping(now)
             if now - last_log >= 600:
                 last_log = now
-                logging.info("tracking %d | %s | %s | viewed: %s", len(self.tracks), self.rate.status(now),
+                mode = f"whole country, now about every {self.box_interval(now):.0f} s, age sum {self.age_sum:.0f} s" if self.box_mode(now) else self.rate.status(now)
+                logging.info("tracking %d | %s | %s | viewed: %s", len(self.tracks), mode,
                              self.budget.status(now), ", ".join(sorted(self.demand)) or "nothing")
                 logging.info("error model: %s", self.err.summary())
+                logging.info(self.radar.summary(self.err))
                 if self.swim is not None:
                     logging.info(self.swim.status())
             next_t = max(next_t + self.next_wait(), now)       # never burst to catch up
@@ -1625,6 +1916,11 @@ if __name__ == "__main__":
     ap.add_argument("--demand", default=DEMAND_PATH,
                     help="demand file written by feed_server.py; only circles requested in the last 15 min are "
                          "polled. Pass an empty string to poll everywhere (default %(default)s)")
+    ap.add_argument("--no-box", action="store_true",
+                    help="poll 250 NM circles only, never the whole lower 48 in one request")
+    ap.add_argument("--box-every", type=float, default=0.0,
+                    help="fixed seconds between whole-country queries; 0 = time them to keep the sum of position "
+                         "ages lowest within the daily budget (default %(default)s)")
     ap.add_argument("--no-swim", action="store_true", help="don't connect to FAA SWIM even if configured")
     ap.add_argument("--fresh", action="store_true", help="ignore saved positions / aircraft info at startup")
     ap.add_argument("-q", "--quiet", action="store_true")
@@ -1644,6 +1940,7 @@ if __name__ == "__main__":
     fc = Forecaster(swim=swim, min_interval=args.min_interval)
     fc.query_jitter_nm, fc.time_jitter = max(0.0, args.jitter_nm), max(0.0, args.time_jitter)
     fc.budget.limit, fc.demand_path = max(0, args.daily_budget), args.demand
+    fc.use_box, fc.box_every_s = not args.no_box, max(0.0, args.box_every)
     fc.run(
         args.out, args.lead, bootstrap=not args.fresh, info_path=args.info, public_path=args.public,
         feed_path=args.feed)

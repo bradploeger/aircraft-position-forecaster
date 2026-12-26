@@ -6,7 +6,7 @@ through `https://ads-b.arkturis.com`.
 
 | File | What it does |
 |---|---|
-| `adsb_forecaster.py` | Polls adsb.lol 250 NM circles (self-tuning rate), tracks every aircraft, forecasts paths from FAA route data, detects landings, filters LADD aircraft, writes `feed.npz` (numpy arrays) every 5 s |
+| `adsb_forecaster.py` | Polls the whole lower 48 from adsb.lol in one request, evenly through the day (250 NM circles as a fallback), tracks every aircraft, forecasts paths from FAA route data, detects landings, filters LADD aircraft, writes `feed.npz` (numpy arrays) every 5 s |
 | `swim_ingest.py` | FAA SWIM (SCDS) ingest: SFDPS and TFMS flight plans, routes, assigned altitudes and radar positions; NASR fix/airway lookup; IndustryLADD list |
 | `circles.py` | The 21 query circles, the 19 hub terminal areas, and the demand file shared by the other two |
 | `feed_server.py` | HTTP API over `feed.npz`, in the adsb.lol v2 format (`/v2/point/...`, `/v2/box/...`, `/v2/all`, `/v2/hex/...`, `/health`; `?path=1`, `?lead=`) |
@@ -65,8 +65,60 @@ sudo bash adsb-feed-tunnel.sh pi feed-tunnel.conf     # on the Pi, with that fil
 
 ## Saving adsb.lol queries
 
-adsb.lol allows 500 queries a day without a key (more with a feeder or sponsor key), so the forecaster only
-polls where someone is looking:
+adsb.lol allows 500 queries a day without a key (more with a feeder or sponsor key).
+
+### The whole country in one query
+
+adsb.lol's re-api answers a box query, `https://api.adsb.lol/re-api/?box=24,50,-125,-66&jv2` (south, north,
+west, east), with every aircraft in the lower 48 in the same layout as its v2 API: about 7,500 aircraft,
+3.7 MB, or 570 KB compressed. It counts as one query, like one circle.
+
+The queries are timed to keep the **sum of position ages** across all aircraft as low as the daily quota
+allows. Data is ranked ADS-B first, then a radar fix from SWIM, then a flight-plan or dead-reckoning
+projection:
+
+- A position's age counts from its last ADS-B fix, or from its last radar fix plus radar's equivalent age
+  (below). Between fixes, the age keeps growing while the position is projected.
+- Only aircraft in the last answer count, since those are the ones a query can refresh.
+- The forecaster adds up the age-seconds (the age sum, integrated over time) since the last query, and
+  sends the next one when they reach a threshold. With n aircraft ageing, a gap of d seconds collects
+  n d²/2 age-seconds, and for a fixed number of queries the total is least when every gap collects the
+  same amount. So queries come in proportion to the square root of traffic. That's about 8% less total age
+  than spacing them evenly, or in proportion to traffic, which come out the same. Radar coverage slows the
+  age sum, so it also stretches the gaps.
+- The threshold is set after each query from the queries left today and a curve of how fast the age sum
+  grows at each hour of the UTC day. The curve starts from the server's usual daily traffic shape (lowest
+  around 5 am Eastern), learns from what it measures, and is saved with the forecaster's state.
+- Queries not sent while nobody was looking, or across a restart, speed up the rest of the day, and the day
+  never goes over quota.
+
+With 1,000 a day: about every 67 s through the Eastern afternoon, every 90 s at 11 pm, every 171 s at
+5 am. Queries are never closer than 30 s or further apart than 15 minutes, and a failed query is retried
+after a normal gap. Only while anyone has requested traffic in the last 15 minutes; no queries otherwise.
+`--box-every SECONDS` fixes the spacing instead.
+
+### What a radar fix is worth
+
+When a SWIM radar fix arrives within 5 s of an ADS-B fix for the same aircraft, the forecaster measures how
+far apart they are, with the ADS-B fix moved forward to the radar fix's time. ADS-B positions are good to
+tens of metres, so that distance is the radar's error. Pairs more than 3 NM apart are skipped, as more
+likely two aircraft mixed up than radar error. The mean squared error is kept per flight phase.
+
+The error model already knows how forecast error grows with the age of an ADS-B fix, per phase. Radar's
+equivalent age is the age at which that error matches the radar's: a radar fix 0.3 NM off, where ADS-B
+forecasts drift 0.6 NM a minute, is worth an ADS-B fix 30 s old. That age is used both when choosing
+between a radar fix and an ADS-B fix and when timing box queries. It's 15 s (`SWIM_PREFER_S`) until 100
+pairs have been measured, uses all phases together until a phase has 100 of its own, and is never more than
+2 minutes. It's saved with the forecaster's state and logged every 10 minutes with the error model.
+
+The box query isn't part of adsb.lol's documented API, so it could change without notice. If it is
+refused (HTTP 400, 403, 404, 405 or 410) or the answer has no aircraft list, the forecaster polls circles
+as below for an hour, then tries the box again. A 429 backs off as usual and keeps the box. `--no-box`
+keeps to circles.
+
+### Circles
+
+When polling circles, the forecaster only polls where someone is looking:
 
 - `feed_server.py` notes the circle each `/v2/point` or `/v2/box` request falls in (for a request inside a hub's
   40 NM terminal area, the circle that holds that whole area; otherwise the circle centred nearest it) and writes

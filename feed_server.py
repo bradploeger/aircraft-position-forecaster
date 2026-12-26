@@ -41,6 +41,8 @@ Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
                                         every 6 hours: wind and temperature at seven levels, see aloft.py).
                                         503 until the first maps are built
   /health                               feed age and counts (for monitoring)
+  /status                               status page for the forecaster and MSCLO (HTML, see status.py); /v2/status
+                                        the same as JSON
 Query parameters
   lead=SECONDS   positions this far ahead of now (0-900, default 0)
   path=1         include each aircraft's remaining forecast path
@@ -74,6 +76,7 @@ from urllib.parse import urlsplit, parse_qs
 import numpy as np
 
 from circles import circle_for, DemandRecorder
+import status
 from clouds import Clouds, MAX_RADIUS_NM as CLOUDS_MAX_NM
 from satclouds import SatClouds, h5py
 try:
@@ -338,6 +341,9 @@ ROUTES = [
     (re.compile(r"^/v2/callsign/([A-Za-z0-9,]{2,})/?$"), "callsign"),
     (re.compile(r"^/v2/reg/([A-Za-z0-9\-,]{2,})/?$"), "reg"),
     (re.compile(r"^/health/?$"), "health"),
+    (re.compile(r"^/v2/status/?$"), "status"),
+    (re.compile(r"^/status/?$"), "statuspage"),
+    (re.compile(r"^/status\.css$"), "statuscss"),
 ]
 
 
@@ -351,6 +357,9 @@ class Handler(BaseHTTPRequestHandler):
     cloud3d = None
     maps = None
     aloft = None
+    publisher = None
+    watch: status.ProductWatch = None
+    status_path = None                      # status.json written by adsb_forecaster.py
     auth: dict = {}                         # version -> secret; empty = count every request as demand
     cache: dict = {}
     cache_lock = threading.Lock()
@@ -424,6 +433,8 @@ class Handler(BaseHTTPRequestHandler):
         else:
             return self._send(404, {"msg": "unknown endpoint; see https://github.com/bradploeger/aircraft-position-forecaster/blob/main/docs/API.md"})
 
+        if kind in ("status", "statuspage", "statuscss"):
+            return self._status(kind, feed)
         if kind == "health":
             age = time.time() - feed.gen if feed.gen else None
             return self._send(200 if age is not None and age < STALE_FAIL_S else 503,
@@ -541,6 +552,32 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, body=hit)
 
 
+    def _status(self, kind, feed):
+        if kind == "statuscss":
+            return self._text(status.CSS, "text/css; charset=utf-8", 3600)
+        now = time.time()
+        doc = status.status_doc(status.read_forecaster(self.status_path, now) if self.status_path else None,
+                                self.watch.doc() if self.watch else None, feed.n,
+                                now - feed.gen if feed.gen else None, now)
+        if kind == "status":
+            return self._send(200, doc, max_age=30)
+        return self._text(status.render(doc), "text/html; charset=utf-8", 30)
+
+    def _text(self, text, ctype, max_age):
+        body = text.encode()
+        gz = "gzip" in (self.headers.get("Accept-Encoding") or "")
+        if gz:
+            body = gzip.compress(body, 5)
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", f"public, max-age={max_age}")
+        if gz:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def _wanted(self, lat, lon):
         if self.demand is None or not (-90 <= lat <= 90 and -180 <= lon <= 180):
             return
@@ -575,6 +612,8 @@ def main():
     ap.add_argument("--demand", default=None,
                     help="where to write the demand file for adsb_forecaster.py (default: demand.json beside the "
                          "feed file; empty string = don't record demand)")
+    ap.add_argument("--status", default=None,
+                    help="status.json written by adsb_forecaster.py, for /status (default: beside the feed file)")
     ap.add_argument("--no-clouds", dest="clouds", action="store_false", help="don't fetch airport cloud reports")
     ap.add_argument("--no-sat", dest="sat", action="store_false", help="don't add GOES satellite cloud cover to cloud reports")
     ap.add_argument("--no-storms", dest="storms", action="store_false", help="don't serve 3D weather radar")
@@ -603,6 +642,7 @@ def main():
     from publish import Publisher
     store = Store.from_env()
     pub = Publisher(store).start() if store else None
+    Handler.publisher = pub
     if not pub:
         logging.info("publish: off (no MSCLO_S3_* settings): viewers read everything from this server, and the loop is kept in memory only")
     if Handler.clouds is not None:
@@ -621,6 +661,8 @@ def main():
         threading.Thread(target=_keep_publishing, args=(Handler.cloud3d, Handler.storms), daemon=True).start()
     elif args.cloud3d:
         logging.warning("cloud3d: off, because h5py isn't installed (pip install -r requirements.txt)")
+    Handler.status_path = args.status or os.path.join(os.path.dirname(os.path.abspath(args.feed)), "status.json")
+    Handler.watch = status.ProductWatch(status.msclo_products(Handler)).start()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
     logging.info("traffic feed on http://%s:%d (feed: %s, %d aircraft)", args.host, args.port, args.feed,

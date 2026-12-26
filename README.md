@@ -8,6 +8,7 @@ through `https://ads-b.arkturis.com`.
 |---|---|
 | `adsb_forecaster.py` | Polls the whole lower 48 from adsb.lol in one request, evenly through the day (250 NM circles as a fallback), tracks every aircraft, forecasts paths from FAA route data, detects landings, filters LADD aircraft, writes `feed.npz` (numpy arrays) every 5 s |
 | `swim_ingest.py` | FAA SWIM (SCDS) ingest: SFDPS and TFMS flight plans, routes, assigned altitudes and radar positions; NASR fix/airway lookup; IndustryLADD list |
+| `status.py` | The status page for the forecaster and MSCLO, served by `feed_server.py` at `/status` |
 | `circles.py` | The 21 query circles, the 19 hub terminal areas, and the demand file shared by the other two |
 | `feed_server.py` | HTTP API over `feed.npz`, in the adsb.lol v2 format (`/v2/point/...`, `/v2/box/...`, `/v2/all`, `/v2/hex/...`, `/health`; `?path=1`, `?lead=`) |
 | `clouds.py` | Airport cloud reports from the National Weather Service, for SkyTag's "above clouds" check. Run it on its own to test the download |
@@ -166,6 +167,26 @@ MSCLO_S3_SECRET_KEY=...
 ```
 
 The key needs read and write access to the bucket. The server turns on CORS for the bucket when it starts.
+
+## Status page
+
+`feed_server.py` serves a status page at `/status` on both sites (`https://ads-b.arkturis.com/status`,
+`https://msclo.arkturis.com/status`), and the same figures as JSON at `/v2/status`. It reloads every minute.
+
+- **Forecaster**, from `status.json`, which `adsb_forecaster.py` writes every minute (`--status`): aircraft
+  tracked now, split by whether their newest fix is ADS-B or radar; a chart of the same every 5 minutes
+  over the last 24 hours; aircraft served; adsb.lol queries per hour over the last 24 hours, with failures,
+  today's count against the quota and the current query spacing; and the error model: forecast error at
+  1, 5, 10 and 15 minutes per flight phase, the route-following comparison, and radar error with its
+  equivalent ADS-B age. The 24-hour logs are saved with the forecaster's state, so they survive restarts.
+- **MSCLO**, from the products `feed_server.py` builds: airport reports, satellite cloud layers, radar,
+  3D clouds and their loop, surface maps, winds aloft and object storage uploads. For each: status (OK,
+  behind, failing, idle when it's only built while someone is watching), data time and age, builds in the
+  last 24 hours (counted from when `feed_server.py` started), size and notes.
+
+The page is plain HTML and SVG with its stylesheet at `/status.css`, because MSCLO's Content-Security-Policy
+allows no inline styles or scripts. It shows nothing about any user. The nginx location blocks in `deploy/`
+pass `/status` through to `feed_server.py`.
 
 ## Privacy
 

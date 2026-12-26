@@ -4,7 +4,7 @@ ADS-B position forecaster for the lower 48 (adsb.lol v2 API + optional FAA SWIM)
 
 - Polls the whole lower 48 in one adsb.lol request (a box query on its re-api), timed to keep the sum of
   position ages as low as the daily quota allows. A position's age counts from its last ADS-B fix, or from
-  its last radar fix plus SWIM_PREFER_S, since radar is worth less; between fixes it is a flight-plan or
+  its last radar fix plus the radar's equivalent age (RadarModel), since radar is worth less; between fixes it is a flight-plan or
   dead-reckoning projection. The next query goes out once the age summed over aircraft and over time since
   the last one (age-seconds) reaches a threshold, which works out to querying in proportion to the square
   root of traffic; the threshold is set from TrafficCurve so the day's quota lasts the day. adsb.lol doesn't document
@@ -29,6 +29,9 @@ ADS-B position forecaster for the lower 48 (adsb.lol v2 API + optional FAA SWIM)
     * A/B-tests route-following against dead reckoning on live data and automatically
       stops using route-following for any class of traffic where it is worse.
 - Learns error-vs-age curves per flight phase from re-observations.
+- Learns how far SWIM radar fixes are from ADS-B fixes of the same aircraft at the same moment, and so
+  how old an ADS-B fix would have to be to be as wrong as a fresh radar fix (RadarModel). A radar fix is
+  treated as an ADS-B fix that much older, both when choosing between them and when timing queries.
 - Forecasts are kept for up to MAX_STALE_S (15 min).
 - What gets published (feed.npz, public_positions.json) follows one rule: an aircraft gets a
   forecast position and path only when it has FAA data (a SWIM flight-plan route it is
@@ -115,7 +118,7 @@ MAX_STALE_S = 15 * 60
 PATH_MAX_S = FEED_LEADS[-1]    # forecast paths for display run this far ahead, whatever the age of the last fix
 MAX_POS_AGE_S = 60
 OBSERVED_MAX_S = 120.0         # aircraft without FAA route data: published at their last real position for this long
-SWIM_PREFER_S = 15.0
+SWIM_PREFER_S = 15.0           # radar fix counted as an ADS-B fix this much older, until RadarModel has learned better
 HIST_EVERY_S = 60.0            # keep one past state per minute for forecast scoring           # use a SWIM radar position over ADS-B only if this much newer
 EARTH_NM = 3440.065
 
@@ -372,6 +375,60 @@ class ErrorModel:
         for k, v in (d.get("ab") or {}).items():
             if k in self.ab and len(v) == 3:
                 self.ab[k] = [float(v[0]), float(v[1]), int(v[2])]
+
+
+class RadarModel:
+    """How far SWIM radar fixes are from the truth, per flight phase, measured against ADS-B fixes of the
+    same aircraft taken at nearly the same moment (ADS-B position is accurate to tens of metres). Turned
+    into an equivalent age: how old an ADS-B fix would be, by ErrorModel's error-vs-age curve, to be as
+    wrong as a fresh radar fix."""
+    PAIR_S = 5.0               # radar and ADS-B fixes this close in time are compared
+    MAX_ERR_NM = 3.0           # further apart than this is more likely two aircraft than radar error
+    MIN_SAMPLES = 100
+    MAX_AGE_S = 120.0          # never counts a radar fix as worse than an ADS-B fix this old
+
+    def __init__(self):
+        self.mse = {p: 0.0 for p in PHASES}
+        self.n = {p: 0 for p in PHASES}
+
+    def update(self, phase, err_nm):
+        if err_nm > self.MAX_ERR_NM:
+            return
+        self.n[phase] += 1
+        w = max(1.0 / self.n[phase], 0.002)
+        self.mse[phase] += w * (err_nm ** 2 - self.mse[phase])
+
+    def variance(self, phase):
+        """Radar error variance (NM^2) for the phase, or for all phases together, or None if too few."""
+        if self.n[phase] >= self.MIN_SAMPLES:
+            return self.mse[phase]
+        total = sum(self.n.values())
+        if total >= self.MIN_SAMPLES:
+            return sum(self.mse[p] * self.n[p] for p in PHASES) / total
+        return None
+
+    def equivalent_age(self, phase, err: "ErrorModel") -> float:
+        v = self.variance(phase)
+        if v is None:
+            return SWIM_PREFER_S
+        # ADS-B error by age, compared as RMS error (in NM), which grows about steadily with age
+        ys = np.sqrt(np.concatenate([[0.0], err.curve(phase)]))
+        xs = np.concatenate([[0.0], (np.arange(err.NBINS) + 0.5) * err.BIN_S])
+        keep = np.concatenate([[True], np.diff(ys) > 0])               # np.interp needs rising values
+        return float(min(self.MAX_AGE_S, np.interp(math.sqrt(v), ys[keep], xs[keep])))
+
+    def summary(self, err):
+        rows = [f"{p} {math.sqrt(self.mse[p]):.2f}nm (n={self.n[p]}) = ADS-B {self.equivalent_age(p, err):.0f}s old"
+                for p in PHASES if self.n[p]]
+        return "radar vs ADS-B: " + (", ".join(rows) or "no pairs yet")
+
+    def to_json(self):
+        return {"mse": self.mse, "n": self.n}
+
+    def from_json(self, d):
+        for p in PHASES:
+            if p in (d.get("n") or {}):
+                self.mse[p], self.n[p] = float(d["mse"][p]), int(d["n"][p])
 
 
 # ----------------------------------------------------------------------------- aircraft database
@@ -940,6 +997,9 @@ class Forecaster:
     def __init__(self, fetch=None, clock=time.time, swim=None, min_interval=MIN_INTERVAL_S, fetch_box=None):
         self.tracks: dict[str, Track] = {}
         self.err = ErrorModel()
+        self.radar = RadarModel()
+        self.radar_ages = {p: SWIM_PREFER_S for p in PHASES}   # RadarModel.equivalent_age, refreshed each minute
+        self.radar_ages_t = -1e9
         self.to_learn, self.learn_since = [], 0.0      # (past state, new fix) pairs waiting to be scored
         self.clock = clock
         self.fetch = fetch or self._fetch_http
@@ -1215,7 +1275,12 @@ class Forecaster:
             if hx:
                 anon = self.tracks.pop("~" + fp.callsign, None)     # same flight, tracked before we knew its address
                 old = old or anon
-            if old is not None and fp.pos_t <= old.t + (SWIM_PREFER_S if old.src == "adsb" else 1):
+            if old is not None and old.src == "adsb" and not old.on_ground and abs(fp.pos_t - old.t) <= RadarModel.PAIR_S:
+                # the same aircraft seen by radar and ADS-B at nearly the same moment: how far off is radar?
+                d = fp.pos_t - old.t
+                plat, plon, _ = destination(old.lat, old.lon, old.trk, old.gs * d / 3600)
+                self.radar.update(old.phase, float(haversine_nm(plat, plon, fp.pos_lat, fp.pos_lon)))
+            if old is not None and fp.pos_t <= old.t + (self.radar_age(old.phase) if old.src == "adsb" else 1):
                 continue                                   # keep the (more accurate) ADS-B fix
             trk = fp.pos_trk
             if trk is None and old is not None and fp.pos_t - old.t > 5:
@@ -1315,8 +1380,8 @@ class Forecaster:
             t_fix = t_now - float(seen_pos)
             old = self.tracks.get(hx)
             # ADS-B is more accurate than radar-derived SWIM positions: it replaces a SWIM fix
-            # unless that fix is more than SWIM_PREFER_S newer.
-            if old is not None and (t_fix <= old.t + 0.5 if old.src == "adsb" else t_fix < old.t - SWIM_PREFER_S):
+            # unless that fix is newer by more than radar's equivalent age.
+            if old is not None and (t_fix <= old.t + 0.5 if old.src == "adsb" else t_fix < old.t - self.radar_age(old.phase)):
                 old.last_query_t = t_now
                 continue
             alt_raw = a.get("alt_baro", a.get("alt_geom"))
@@ -1518,7 +1583,7 @@ class Forecaster:
                 "error_model": self.err.to_json(),
                 "rate": self.rate.to_json(), "budget": self.access[0].budget.to_json(),
                 "other_budgets": {a.name: a.budget.to_json() for a in self.access[1:]},
-                "traffic": self.traffic.to_json()}
+                "traffic": self.traffic.to_json(), "radar": self.radar.to_json()}
 
     def bootstrap(self, path):
         try:
@@ -1572,6 +1637,8 @@ class Forecaster:
         for a in self.access[1:]:
             a.budget.from_json((st.get("other_budgets") or {}).get(a.name) or {})
         self.traffic.from_json(st.get("traffic") or {})
+        self.radar.from_json(st.get("radar") or {})
+        self.radar_ages_t = -1e9
         logging.info("bootstrapped %d tracks from %s (file %.0f s old)", n, path, now - gen)
         return n
 
@@ -1586,9 +1653,18 @@ class Forecaster:
         de = max(-2.5 * sd, min(2.5 * sd, random.gauss(0, sd)))
         return lat + dn / 60.0, lon + de / (60.0 * max(math.cos(math.radians(lat)), 0.2))
 
+    def radar_age(self, phase) -> float:
+        """A radar fix counts as an ADS-B fix this many seconds older (learned; SWIM_PREFER_S until then)."""
+        return self.radar_ages.get(phase, SWIM_PREFER_S)
+
+    def refresh_radar_ages(self, now):
+        if now - self.radar_ages_t >= 60:
+            self.radar_ages = {p: self.radar.equivalent_age(p, self.err) for p in PHASES}
+            self.radar_ages_t = now
+
     def position_age(self, tr: Track, now) -> float:
-        """How old an aircraft's position is, counting a radar fix as an ADS-B fix SWIM_PREFER_S older."""
-        return min(now - tr.t + (SWIM_PREFER_S if tr.src == "swim" else 0.0), MAX_STALE_S)
+        """How old an aircraft's position is, counting a radar fix as an older ADS-B fix (radar_age)."""
+        return min(now - tr.t + (self.radar_age(tr.phase) if tr.src == "swim" else 0.0), MAX_STALE_S)
 
     def age_sum_now(self, now) -> float:
         """Summed position age of the aircraft a box query would refresh: those in the last answer."""
@@ -1660,6 +1736,7 @@ class Forecaster:
     def step(self):
         now = self.clock()
         self.expire(now)
+        self.refresh_radar_ages(now)
         self.merge_swim(now)
         self.select_access(now)
         if now < self.rate.pause_until:
@@ -1814,6 +1891,7 @@ class Forecaster:
                 logging.info("tracking %d | %s | %s | viewed: %s", len(self.tracks), mode,
                              self.budget.status(now), ", ".join(sorted(self.demand)) or "nothing")
                 logging.info("error model: %s", self.err.summary())
+                logging.info(self.radar.summary(self.err))
                 if self.swim is not None:
                     logging.info(self.swim.status())
             next_t = max(next_t + self.next_wait(), now)       # never burst to catch up

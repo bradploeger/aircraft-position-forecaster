@@ -77,9 +77,8 @@ The queries are timed to keep the **sum of position ages** across all aircraft a
 allows. Data is ranked ADS-B first, then a radar fix from SWIM, then a flight-plan or dead-reckoning
 projection:
 
-- A position's age counts from its last ADS-B fix, or from its last radar fix plus 15 s
-  (`SWIM_PREFER_S`, the same allowance the forecaster uses when choosing between the two). Between fixes,
-  the age keeps growing while the position is projected.
+- A position's age counts from its last ADS-B fix, or from its last radar fix plus radar's equivalent age
+  (below). Between fixes, the age keeps growing while the position is projected.
 - Only aircraft in the last answer count, since those are the ones a query can refresh.
 - The forecaster adds up the age-seconds (the age sum, integrated over time) since the last query, and
   sends the next one when they reach a threshold. With n aircraft ageing, a gap of d seconds collects
@@ -97,6 +96,20 @@ With 1,000 a day: about every 67 s through the Eastern afternoon, every 90 s at 
 5 am. Queries are never closer than 30 s or further apart than 15 minutes, and a failed query is retried
 after a normal gap. Only while anyone has requested traffic in the last 15 minutes; no queries otherwise.
 `--box-every SECONDS` fixes the spacing instead.
+
+### What a radar fix is worth
+
+When a SWIM radar fix arrives within 5 s of an ADS-B fix for the same aircraft, the forecaster measures how
+far apart they are, with the ADS-B fix moved forward to the radar fix's time. ADS-B positions are good to
+tens of metres, so that distance is the radar's error. Pairs more than 3 NM apart are skipped, as more
+likely two aircraft mixed up than radar error. The mean squared error is kept per flight phase.
+
+The error model already knows how forecast error grows with the age of an ADS-B fix, per phase. Radar's
+equivalent age is the age at which that error matches the radar's: a radar fix 0.3 NM off, where ADS-B
+forecasts drift 0.6 NM a minute, is worth an ADS-B fix 30 s old. That age is used both when choosing
+between a radar fix and an ADS-B fix and when timing box queries. It's 15 s (`SWIM_PREFER_S`) until 100
+pairs have been measured, uses all phases together until a phase has 100 of its own, and is never more than
+2 minutes. It's saved with the forecaster's state and logged every 10 minutes with the error model.
 
 The box query isn't part of adsb.lol's documented API, so it could change without notice. If it is
 refused (HTTP 400, 403, 404, 405 or 410) or the answer has no aircraft list, the forecaster polls circles

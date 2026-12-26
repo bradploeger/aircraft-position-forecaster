@@ -2,12 +2,16 @@
 """
 ADS-B position forecaster for the lower 48 (adsb.lol v2 API + optional FAA SWIM).
 
-- Polls adsb.lol 250 NM circles. The polling interval tunes itself (RateController):
+- Polls the whole lower 48 in one adsb.lol request (a box query on its re-api), evenly through the
+  UTC day: one every 86,400 s / daily quota, so 87 s with a 1,000-a-day key. adsb.lol doesn't document
+  the box query, so if it stops being accepted the forecaster falls back to the circles below for an
+  hour, then tries the box again. --no-box keeps to the circles.
+- Otherwise polls adsb.lol 250 NM circles. The polling interval tunes itself (RateController):
   it speeds up slowly while requests succeed, backs off on HTTP 429, remembers the
   interval that triggered the 429, and only re-probes faster after a hold period that
   doubles each time the same limit is hit, so 429s become rare once the limit is found.
   Never queries the same circle more than once per 20 s.
-- Only polls circles people are looking at: feed_server.py records the circle of each
+- Only polls when people are looking, and only circles they are looking at: feed_server.py records the circle of each
   traffic request in demand.json, and a circle with no request in 15 minutes is skipped
   however stale its traffic is. Among the rest, picks the circle whose refresh removes the
   most forecast uncertainty, weighted by how much it is being viewed.
@@ -59,6 +63,11 @@ except ImportError:          # SWIM module optional
 
 # ----------------------------------------------------------------------------- config
 API_URL = "https://api.adsb.lol/v2/lat/{lat:.4f}/lon/{lon:.4f}/dist/{r}"
+BOX_URL = "https://api.adsb.lol/re-api/?box={s},{n},{w},{e}&jv2"   # undocumented, but answers like the v2 API
+BOX = (24.0, 50.0, -125.0, -66.0)      # south, north, west, east: the lower 48
+BOX_RETRY_S = 3600.0                   # once the box query isn't accepted, poll circles this long before trying it again
+BOX_TIMEOUT_S = 40.0                   # the whole country is about 3.7 MB (570 KB compressed)
+BOX_GONE_CODES = (400, 403, 404, 405, 410)
 AIRCRAFT_DB_URL = "https://github.com/wiedehopf/tar1090-db/raw/refs/heads/csv/aircraft.csv.gz"
 CALL_HEX_MAX_AGE_S = 3 * 3600  # callsigns are reused: forget which aircraft flew one after this long
 MAX_VR_FPM = 10000.0           # faster climbs or descents than this are data errors
@@ -856,12 +865,18 @@ class Candidate:
 
 
 class Forecaster:
-    def __init__(self, fetch=None, clock=time.time, swim=None, min_interval=MIN_INTERVAL_S):
+    def __init__(self, fetch=None, clock=time.time, swim=None, min_interval=MIN_INTERVAL_S, fetch_box=None):
         self.tracks: dict[str, Track] = {}
         self.err = ErrorModel()
         self.to_learn, self.learn_since = [], 0.0      # (past state, new fix) pairs waiting to be scored
         self.clock = clock
         self.fetch = fetch or self._fetch_http
+        self.fetch_box = fetch_box or self._fetch_box_http
+        self.use_box = True                    # poll the lower 48 in one request (see BOX_URL)
+        self.box_every_s = 0.0                 # 0 = spread the current key's daily quota evenly over the day
+        self.box_next = 0.0                    # when the next box query is due
+        self.box_off_until = 0.0               # box query not accepted: circles until then
+        self.box_cand = Candidate("US", (BOX[0] + BOX[1]) / 2, (BOX[2] + BOX[3]) / 2)
         # the query circles (see circles.py); hub terminal areas each sit wholly inside one of them
         self.cands = [Candidate(k, la, lo) for k, (la, lo) in CIRCLES.items()]
         self.rate = RateController(floor=min_interval)
@@ -921,12 +936,18 @@ class Forecaster:
             self.api = api
 
     def _fetch_http(self, lat, lon):
-        url = API_URL.format(lat=lat, lon=lon, r=RADIUS_NM)
+        return self._get(API_URL.format(lat=lat, lon=lon, r=RADIUS_NM), 15)
+
+    def _fetch_box_http(self):
+        s, n, w, e = BOX
+        return self._get(BOX_URL.format(s=s, n=n, w=w, e=e), BOX_TIMEOUT_S)
+
+    def _get(self, url, timeout):
         headers = {"User-Agent": USER_AGENT, "Accept": "application/json", "Accept-Encoding": "gzip"}
         if self.api.key:
             headers["x-api-key"] = self.api.key
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             body = r.read()
             if (r.headers.get("Content-Encoding") or "").lower() == "gzip":
                 body = gzip.decompress(body)
@@ -1485,8 +1506,21 @@ class Forecaster:
         de = max(-2.5 * sd, min(2.5 * sd, random.gauss(0, sd)))
         return lat + dn / 60.0, lon + de / (60.0 * max(math.cos(math.radians(lat)), 0.2))
 
+    def box_interval(self) -> float:
+        """Seconds between box queries: the daily quota of the key in use spread evenly over the day."""
+        if self.box_every_s > 0:
+            return self.box_every_s
+        limit = self.budget.limit
+        return float(math.ceil(86400 / limit)) if limit > 0 else START_INTERVAL_S
+
+    def box_mode(self, now) -> bool:
+        return self.use_box and now >= self.box_off_until
+
     def next_wait(self):
         """Interval to the next query with Gaussian timing noise (never below half of it)."""
+        now = self.clock()
+        if self.box_mode(now):                 # wake for the box query on time, and meanwhile keep the feed current
+            return max(0.2, min(FEED_EVERY_S, self.box_next - now))
         if self.time_jitter <= 0:
             return self.rate.interval
         return self.rate.interval * max(0.5, 1.0 + random.gauss(0, self.time_jitter))
@@ -1509,7 +1543,12 @@ class Forecaster:
         self.expire(now)
         self.merge_swim(now)
         self.select_access(now)
-        if now < self.rate.pause_until or not self.budget.available(now):
+        if now < self.rate.pause_until:
+            return
+        if self.box_mode(now):
+            self._box_step(now)
+            return
+        if not self.budget.available(now):
             return
         self.refresh_demand(now)
         cand = self.choose_query(now)
@@ -1524,26 +1563,68 @@ class Forecaster:
             self.rate.ok(now)
             logging.debug("query %-4s: %4d ac, %3d new | tracking %5d", cand.name, n, new, len(self.tracks))
         except urllib.error.HTTPError as e:
-            if e.code == 429:
-                ra = e.headers.get("Retry-After") if e.headers else None
-                try:
-                    ra = float(ra) if ra else None
-                except ValueError:
-                    ra = None
-                self.rate.throttled(now, ra)
-                logging.warning("429 from adsb.lol -> %s", self.rate.status(now))
-            elif e.code == 401:                            # key rejected: use the next one for a while
-                self.api.rejected_until = now + KEY_RETRY_S
-                logging.warning("adsb.lol rejected %s, trying it again in %.0f min", self.api.name, KEY_RETRY_S / 60)
-                if self.api is self.access[-1]:            # nothing left to fall back to
-                    self.rate.pause_until = now + KEY_RETRY_S
-            elif e.code >= 500:
-                self.rate.server_error(now)
-                logging.warning("HTTP %s from adsb.lol, pausing 30 s", e.code)
-            else:
-                logging.warning("HTTP %s from adsb.lol for %s", e.code, cand.name)
+            self._http_error(e, now, cand.name)
         except Exception as e:
             logging.warning("query %s failed: %s", cand.name, e)
+
+    def _box_step(self, now):
+        """One query for the whole lower 48, when it is due."""
+        if now < self.box_next or not self.budget.available(now):
+            return
+        self.refresh_demand(now)
+        if self.demand_path and not self.demand:   # nobody is looking
+            return
+        self.box_next = now + self.box_interval()
+        self.budget.spend(now)
+        try:
+            data = self.fetch_box()
+            if not isinstance(data, dict) or not isinstance(data.get("ac"), list):
+                raise ValueError("no aircraft list in the answer")
+            n, new = self.ingest(self.box_cand, data, now)
+            self._box_circles(data["ac"], now)
+            self.rate.ok(now)
+            logging.debug("query US  : %4d ac, %3d new | tracking %5d", n, new, len(self.tracks))
+        except urllib.error.HTTPError as e:
+            if e.code in BOX_GONE_CODES:
+                self._box_gone(now, f"HTTP {e.code}")
+            else:
+                self._http_error(e, now, "US")
+        except ValueError as e:                    # includes an answer that isn't JSON
+            self._box_gone(now, str(e))
+        except Exception as e:
+            logging.warning("box query failed: %s", e)
+
+    def _box_gone(self, now, why):
+        self.box_off_until = now + BOX_RETRY_S
+        logging.warning("adsb.lol box query not accepted (%s): polling circles for %.0f min", why, BOX_RETRY_S / 60)
+
+    def _box_circles(self, ac, now):
+        """Each circle has just been seen in full: so the circle scheduler, if it takes over, starts from here."""
+        pts = np.array([(a["lat"], a["lon"]) for a in ac if a.get("lat") is not None and a.get("lon") is not None])
+        for c in self.cands:
+            k = int((haversine_nm(pts[:, 0], pts[:, 1], c.lat, c.lon) <= RADIUS_NM).sum()) if len(pts) else 0
+            c.expected = k if c.expected < 0 else c.expected + 0.5 * (k - c.expected)
+            c.last_t = now
+
+    def _http_error(self, e, now, what):
+        if e.code == 429:
+            ra = e.headers.get("Retry-After") if e.headers else None
+            try:
+                ra = float(ra) if ra else None
+            except ValueError:
+                ra = None
+            self.rate.throttled(now, ra)
+            logging.warning("429 from adsb.lol -> %s", self.rate.status(now))
+        elif e.code == 401:                            # key rejected: use the next one for a while
+            self.api.rejected_until = now + KEY_RETRY_S
+            logging.warning("adsb.lol rejected %s, trying it again in %.0f min", self.api.name, KEY_RETRY_S / 60)
+            if self.api is self.access[-1]:            # nothing left to fall back to
+                self.rate.pause_until = now + KEY_RETRY_S
+        elif e.code >= 500:
+            self.rate.server_error(now)
+            logging.warning("HTTP %s from adsb.lol, pausing 30 s", e.code)
+        else:
+            logging.warning("HTTP %s from adsb.lol for %s", e.code, what)
 
     def _write(self, path, doc):
         tmp = path + ".tmp"
@@ -1598,7 +1679,8 @@ class Forecaster:
                 self.swim.housekeeping(now)
             if now - last_log >= 600:
                 last_log = now
-                logging.info("tracking %d | %s | %s | viewed: %s", len(self.tracks), self.rate.status(now),
+                mode = f"whole country every {self.box_interval():.0f} s" if self.box_mode(now) else self.rate.status(now)
+                logging.info("tracking %d | %s | %s | viewed: %s", len(self.tracks), mode,
                              self.budget.status(now), ", ".join(sorted(self.demand)) or "nothing")
                 logging.info("error model: %s", self.err.summary())
                 if self.swim is not None:
@@ -1625,6 +1707,11 @@ if __name__ == "__main__":
     ap.add_argument("--demand", default=DEMAND_PATH,
                     help="demand file written by feed_server.py; only circles requested in the last 15 min are "
                          "polled. Pass an empty string to poll everywhere (default %(default)s)")
+    ap.add_argument("--no-box", action="store_true",
+                    help="poll 250 NM circles only, never the whole lower 48 in one request")
+    ap.add_argument("--box-every", type=float, default=0.0,
+                    help="seconds between whole-country queries; 0 = 86,400 / the daily budget, so 87 s for 1,000 a day "
+                         "(default %(default)s)")
     ap.add_argument("--no-swim", action="store_true", help="don't connect to FAA SWIM even if configured")
     ap.add_argument("--fresh", action="store_true", help="ignore saved positions / aircraft info at startup")
     ap.add_argument("-q", "--quiet", action="store_true")
@@ -1644,6 +1731,7 @@ if __name__ == "__main__":
     fc = Forecaster(swim=swim, min_interval=args.min_interval)
     fc.query_jitter_nm, fc.time_jitter = max(0.0, args.jitter_nm), max(0.0, args.time_jitter)
     fc.budget.limit, fc.demand_path = max(0, args.daily_budget), args.demand
+    fc.use_box, fc.box_every_s = not args.no_box, max(0.0, args.box_every)
     fc.run(
         args.out, args.lead, bootstrap=not args.fresh, info_path=args.info, public_path=args.public,
         feed_path=args.feed)

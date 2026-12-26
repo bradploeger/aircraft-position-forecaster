@@ -6,7 +6,7 @@ through `https://ads-b.arkturis.com`.
 
 | File | What it does |
 |---|---|
-| `adsb_forecaster.py` | Polls adsb.lol 250 NM circles (self-tuning rate), tracks every aircraft, forecasts paths from FAA route data, detects landings, filters LADD aircraft, writes `feed.npz` (numpy arrays) every 5 s |
+| `adsb_forecaster.py` | Polls the whole lower 48 from adsb.lol in one request, evenly through the day (250 NM circles as a fallback), tracks every aircraft, forecasts paths from FAA route data, detects landings, filters LADD aircraft, writes `feed.npz` (numpy arrays) every 5 s |
 | `swim_ingest.py` | FAA SWIM (SCDS) ingest: SFDPS and TFMS flight plans, routes, assigned altitudes and radar positions; NASR fix/airway lookup; IndustryLADD list |
 | `circles.py` | The 21 query circles, the 19 hub terminal areas, and the demand file shared by the other two |
 | `feed_server.py` | HTTP API over `feed.npz`, in the adsb.lol v2 format (`/v2/point/...`, `/v2/box/...`, `/v2/all`, `/v2/hex/...`, `/health`; `?path=1`, `?lead=`) |
@@ -65,8 +65,25 @@ sudo bash adsb-feed-tunnel.sh pi feed-tunnel.conf     # on the Pi, with that fil
 
 ## Saving adsb.lol queries
 
-adsb.lol allows 500 queries a day without a key (more with a feeder or sponsor key), so the forecaster only
-polls where someone is looking:
+adsb.lol allows 500 queries a day without a key (more with a feeder or sponsor key).
+
+### The whole country in one query
+
+adsb.lol's re-api answers a box query, `https://api.adsb.lol/re-api/?box=24,50,-125,-66&jv2` (south, north,
+west, east), with every aircraft in the lower 48 in the same layout as its v2 API: about 7,500 aircraft,
+3.7 MB, or 570 KB compressed. It counts as one query, like one circle. So the forecaster sends one every
+86,400 s divided by the daily quota of the key in use: every 87 s with `ADSBLOL_DAILY_BUDGET=1000`, 173 s
+without a key. It does this whenever anyone has requested traffic in the last 15 minutes, and makes no
+queries otherwise. `--box-every SECONDS` sets the spacing by hand.
+
+The box query isn't part of adsb.lol's documented API, so it could change without notice. If it is
+refused (HTTP 400, 403, 404, 405 or 410) or the answer has no aircraft list, the forecaster polls circles
+as below for an hour, then tries the box again. A 429 backs off as usual and keeps the box. `--no-box`
+keeps to circles.
+
+### Circles
+
+When polling circles, the forecaster only polls where someone is looking:
 
 - `feed_server.py` notes the circle each `/v2/point` or `/v2/box` request falls in (for a request inside a hub's
   40 NM terminal area, the circle that holds that whole area; otherwise the circle centred nearest it) and writes

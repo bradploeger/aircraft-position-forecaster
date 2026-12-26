@@ -37,7 +37,8 @@ Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
   /v2/clouds/us/at/{id}                 one picture from the loop (id like 20261225T1931Z), binary like /v2/clouds/us
   /v2/maps/us/{name}                    national surface maps from airport reports, rebuilt every 30 minutes, binary:
                                         see maps.py. name: temp, temp-elevation, feels-like, dew-point,
-                                        humidity, feel, pressure, wind.
+                                        humidity, feel, pressure, wind, and winds-aloft (from the GFS model
+                                        every 6 hours: wind and temperature at seven levels, see aloft.py).
                                         503 until the first maps are built
   /health                               feed age and counts (for monitoring)
 Query parameters
@@ -349,6 +350,7 @@ class Handler(BaseHTTPRequestHandler):
     storms = None
     cloud3d = None
     maps = None
+    aloft = None
     auth: dict = {}                         # version -> secret; empty = count every request as demand
     cache: dict = {}
     cache_lock = threading.Lock()
@@ -463,8 +465,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_storms(body, max_age=86400) if body else self._send(404, {"msg": "that picture isn't in the loop (it keeps eight hours)"})
         if kind == "maps":
             from maps import NAMES
+            if m.group(1) == "winds-aloft":
+                if self.aloft is None:
+                    return self._send(503, {"msg": "winds aloft are turned off on this server"}, max_age=0)
+                if self.aloft.gz is None:
+                    return self._send(503, {"msg": "downloading the first model run", "loading": True}, max_age=0)
+                return self._send_storms(self.aloft.gz, max_age=300)
             if m.group(1) not in NAMES:
-                return self._send(404, {"msg": "no such map; try " + ", ".join(NAMES)})
+                return self._send(404, {"msg": "no such map; try " + ", ".join(NAMES + ("winds-aloft",))})
             if self.maps is None:
                 return self._send(503, {"msg": "the surface maps are turned off on this server"}, max_age=0)
             gz = self.maps.gz.get(m.group(1))
@@ -600,6 +608,8 @@ def main():
     if Handler.clouds is not None:
         from maps import Maps
         Handler.maps = Maps(Handler.clouds, publisher=pub).start()
+    from aloft import Aloft
+    Handler.aloft = Aloft(publisher=pub).start()
     if args.storms and Storms:
         Handler.storms = Storms(publisher=pub).start()
     elif args.storms:

@@ -2,8 +2,9 @@
 """
 ADS-B position forecaster for the lower 48 (adsb.lol v2 API + optional FAA SWIM).
 
-- Polls the whole lower 48 in one adsb.lol request (a box query on its re-api), evenly through the
-  UTC day: one every 86,400 s / daily quota, so 87 s with a 1,000-a-day key. adsb.lol doesn't document
+- Polls the whole lower 48 in one adsb.lol request (a box query on its re-api). The day's quota is
+  spread in proportion to how many aircraft are flying (TrafficCurve, learned from the answers): about
+  1 a minute in the afternoon peak, 1 every 7 minutes around 5 am Eastern. adsb.lol doesn't document
   the box query, so if it stops being accepted the forecaster falls back to the circles below for an
   hour, then tries the box again. --no-box keeps to the circles.
 - Otherwise polls adsb.lol 250 NM circles. The polling interval tunes itself (RateController):
@@ -68,6 +69,12 @@ BOX = (24.0, 50.0, -125.0, -66.0)      # south, north, west, east: the lower 48
 BOX_RETRY_S = 3600.0                   # once the box query isn't accepted, poll circles this long before trying it again
 BOX_TIMEOUT_S = 40.0                   # the whole country is about 3.7 MB (570 KB compressed)
 BOX_GONE_CODES = (400, 403, 404, 405, 410)
+BOX_MIN_S, BOX_MAX_S = 30.0, 900.0     # box queries never closer together or further apart than this
+# Aircraft flying over the lower 48 by UTC hour, relative: the starting guess for TrafficCurve, from the
+# server's daily traffic. Lowest around 10 UTC (5 am Eastern), a broad peak from mid-morning Eastern to evening Pacific.
+TRAFFIC_PRIOR = (5.5, 5.0, 4.5, 4.0, 3.3, 2.5, 1.8, 1.3, 1.0, 0.9, 0.9, 1.1,
+                 2.0, 3.0, 4.2, 5.2, 5.8, 6.0, 6.0, 6.0, 6.0, 6.0, 5.9, 5.7)
+TRAFFIC_LEARN = 0.01                   # each box answer moves its hour of the curve this far toward what it saw
 AIRCRAFT_DB_URL = "https://github.com/wiedehopf/tar1090-db/raw/refs/heads/csv/aircraft.csv.gz"
 CALL_HEX_MAX_AGE_S = 3 * 3600  # callsigns are reused: forget which aircraft flew one after this long
 MAX_VR_FPM = 10000.0           # faster climbs or descents than this are data errors
@@ -810,6 +817,11 @@ class QueryBudget:
         self._roll(now)
         return self.used < self.limit and self.tokens >= 1.0
 
+    def left(self, now) -> int:
+        """Queries left today, ignoring the burst limit."""
+        self._roll(now)
+        return self.limit - self.used
+
     def spend(self, now):
         if self.limit <= 0:
             return
@@ -830,6 +842,51 @@ class QueryBudget:
     def from_json(self, d):
         if int(d.get("day", -1)) == self.day:
             self.used = int(d.get("used", 0))
+
+
+class TrafficCurve:
+    """How many aircraft are flying at each time of the UTC day, learned from whole-country answers.
+
+    Starts as TRAFFIC_PRIOR, scaled to the first answer; each answer then nudges its own hour. Read between
+    hour centres by straight lines, so query spacing changes smoothly."""
+
+    def __init__(self):
+        self.w = [float(v) for v in TRAFFIC_PRIOR]
+        self.calibrated = False
+
+    def at(self, t) -> float:
+        x = (t % 86400) / 3600 - 0.5
+        i = math.floor(x); f = x - i
+        return self.w[i % 24] * (1 - f) + self.w[(i + 1) % 24] * f
+
+    def until_midnight(self, t, step=300.0) -> float:
+        """Traffic summed (aircraft x seconds) from t to the end of its UTC day."""
+        end = (t // 86400 + 1) * 86400
+        total, s = 0.0, t
+        while s < end:
+            d = min(step, end - s)
+            total += self.at(s + d / 2) * d
+            s += d
+        return total
+
+    def learn(self, t, n):
+        if n <= 0:
+            return
+        if not self.calibrated:
+            k = n / self.at(t)
+            self.w = [v * k for v in self.w]
+            self.calibrated = True
+            return
+        h = int(t % 86400 // 3600)
+        self.w[h] += TRAFFIC_LEARN * (n - self.w[h])
+
+    def to_json(self):
+        return {"w": [round(v, 1) for v in self.w], "calibrated": self.calibrated}
+
+    def from_json(self, d):
+        w = d.get("w")
+        if isinstance(w, list) and len(w) == 24 and all(isinstance(v, (int, float)) and v > 0 for v in w):
+            self.w, self.calibrated = [float(v) for v in w], bool(d.get("calibrated"))
 
 
 @dataclass
@@ -876,6 +933,7 @@ class Forecaster:
         self.box_every_s = 0.0                 # 0 = spread the current key's daily quota evenly over the day
         self.box_next = 0.0                    # when the next box query is due
         self.box_off_until = 0.0               # box query not accepted: circles until then
+        self.traffic = TrafficCurve()
         self.box_cand = Candidate("US", (BOX[0] + BOX[1]) / 2, (BOX[2] + BOX[3]) / 2)
         # the query circles (see circles.py); hub terminal areas each sit wholly inside one of them
         self.cands = [Candidate(k, la, lo) for k, (la, lo) in CIRCLES.items()]
@@ -1439,7 +1497,8 @@ class Forecaster:
                                for c in self.cands},
                 "error_model": self.err.to_json(),
                 "rate": self.rate.to_json(), "budget": self.access[0].budget.to_json(),
-                "other_budgets": {a.name: a.budget.to_json() for a in self.access[1:]}}
+                "other_budgets": {a.name: a.budget.to_json() for a in self.access[1:]},
+                "traffic": self.traffic.to_json()}
 
     def bootstrap(self, path):
         try:
@@ -1492,6 +1551,7 @@ class Forecaster:
             self.access[0].budget.from_json(st["budget"])
         for a in self.access[1:]:
             a.budget.from_json((st.get("other_budgets") or {}).get(a.name) or {})
+        self.traffic.from_json(st.get("traffic") or {})
         logging.info("bootstrapped %d tracks from %s (file %.0f s old)", n, path, now - gen)
         return n
 
@@ -1506,12 +1566,19 @@ class Forecaster:
         de = max(-2.5 * sd, min(2.5 * sd, random.gauss(0, sd)))
         return lat + dn / 60.0, lon + de / (60.0 * max(math.cos(math.radians(lat)), 0.2))
 
-    def box_interval(self) -> float:
-        """Seconds between box queries: the daily quota of the key in use spread evenly over the day."""
+    def box_interval(self, now) -> float:
+        """Seconds to the next box query: today's remaining quota for the key in use, spread over the rest of
+        the UTC day in proportion to traffic. Self-correcting: queries not sent while nobody was looking, or
+        before a restart, speed up the rest of the day, and the day never ends over quota."""
         if self.box_every_s > 0:
             return self.box_every_s
-        limit = self.budget.limit
-        return float(math.ceil(86400 / limit)) if limit > 0 else START_INTERVAL_S
+        if self.budget.limit <= 0:
+            return BOX_MIN_S
+        left = self.budget.left(now)
+        if left <= 0:
+            return max(BOX_MIN_S, (now // 86400 + 1) * 86400 - now)
+        iv = self.traffic.until_midnight(now) / (left * self.traffic.at(now))
+        return min(BOX_MAX_S, max(BOX_MIN_S, iv))
 
     def box_mode(self, now) -> bool:
         return self.use_box and now >= self.box_off_until
@@ -1569,19 +1636,21 @@ class Forecaster:
 
     def _box_step(self, now):
         """One query for the whole lower 48, when it is due."""
-        if now < self.box_next or not self.budget.available(now):
+        # Not budget.available(): its burst limit would flatten the busy hours to the day's average.
+        if now < self.box_next or (self.budget.limit > 0 and self.budget.left(now) <= 0):
             return
         self.refresh_demand(now)
         if self.demand_path and not self.demand:   # nobody is looking
             return
-        self.box_next = now + self.box_interval()
         self.budget.spend(now)
+        self.box_next = now + self.box_interval(now)
         try:
             data = self.fetch_box()
             if not isinstance(data, dict) or not isinstance(data.get("ac"), list):
                 raise ValueError("no aircraft list in the answer")
             n, new = self.ingest(self.box_cand, data, now)
             self._box_circles(data["ac"], now)
+            self.traffic.learn(now, n)
             self.rate.ok(now)
             logging.debug("query US  : %4d ac, %3d new | tracking %5d", n, new, len(self.tracks))
         except urllib.error.HTTPError as e:
@@ -1679,7 +1748,7 @@ class Forecaster:
                 self.swim.housekeeping(now)
             if now - last_log >= 600:
                 last_log = now
-                mode = f"whole country every {self.box_interval():.0f} s" if self.box_mode(now) else self.rate.status(now)
+                mode = f"whole country, now every {self.box_interval(now):.0f} s" if self.box_mode(now) else self.rate.status(now)
                 logging.info("tracking %d | %s | %s | viewed: %s", len(self.tracks), mode,
                              self.budget.status(now), ", ".join(sorted(self.demand)) or "nothing")
                 logging.info("error model: %s", self.err.summary())
@@ -1710,8 +1779,8 @@ if __name__ == "__main__":
     ap.add_argument("--no-box", action="store_true",
                     help="poll 250 NM circles only, never the whole lower 48 in one request")
     ap.add_argument("--box-every", type=float, default=0.0,
-                    help="seconds between whole-country queries; 0 = 86,400 / the daily budget, so 87 s for 1,000 a day "
-                         "(default %(default)s)")
+                    help="fixed seconds between whole-country queries; 0 = spread the daily budget by traffic, "
+                         "busier hours more often (default %(default)s)")
     ap.add_argument("--no-swim", action="store_true", help="don't connect to FAA SWIM even if configured")
     ap.add_argument("--fresh", action="store_true", help="ignore saved positions / aircraft info at startup")
     ap.add_argument("-q", "--quiet", action="store_true")

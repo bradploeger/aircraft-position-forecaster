@@ -71,10 +71,17 @@ adsb.lol allows 500 queries a day without a key (more with a feeder or sponsor k
 
 adsb.lol's re-api answers a box query, `https://api.adsb.lol/re-api/?box=24,50,-125,-66&jv2` (south, north,
 west, east), with every aircraft in the lower 48 in the same layout as its v2 API: about 7,500 aircraft,
-3.7 MB, or 570 KB compressed. It counts as one query, like one circle. So the forecaster sends one every
-86,400 s divided by the daily quota of the key in use: every 87 s with `ADSBLOL_DAILY_BUDGET=1000`, 173 s
-without a key. It does this whenever anyone has requested traffic in the last 15 minutes, and makes no
-queries otherwise. `--box-every SECONDS` sets the spacing by hand.
+3.7 MB, or 570 KB compressed. It counts as one query, like one circle.
+
+The day's quota is spread in proportion to how many aircraft are flying, so busy hours are polled more
+often. With 1,000 a day that's about one query every 56 s through the afternoon Eastern, slowing to one
+every 6 to 7 minutes around 5 am Eastern, when traffic is lowest. The curve starts from the server's
+usual daily traffic shape and then learns from the aircraft count in each answer, an hour of the day at a
+time; it is saved with the forecaster's state. The spacing is worked out again after every query from the
+queries left today, so queries not sent while nobody was looking, or across a restart, speed up the rest
+of the day, and the day never goes over quota. Queries are never closer than 30 s or further apart than
+15 minutes. Only while anyone has requested traffic in the last 15 minutes; no queries otherwise.
+`--box-every SECONDS` fixes the spacing instead.
 
 The box query isn't part of adsb.lol's documented API, so it could change without notice. If it is
 refused (HTTP 400, 403, 404, 405 or 410) or the answer has no aircraft list, the forecaster polls circles

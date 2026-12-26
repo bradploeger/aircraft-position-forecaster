@@ -6,7 +6,7 @@ import adsb_forecaster as af
 
 
 class Clock:
-    def __init__(self, t=1_798_300_800.0):          # midnight UTC, so the day's quota is all there
+    def __init__(self, t=1_798_243_200.0):          # midnight UTC, so the day's quota is all there
         self.t = t
 
     def __call__(self):
@@ -47,23 +47,55 @@ class BoxPoll(unittest.TestCase):
             self.fc.step()
             self.clock.t += tick
 
-    def test_one_query_every_87_seconds_with_1000_a_day(self):
-        self.assertEqual(self.fc.box_interval(), 87.0)
-        self.run_for(3600)
-        self.assertEqual(len(self.box_calls), 42)            # 3,600 / 87, plus the first one at once
-        self.assertEqual({b - a for a, b in zip(self.box_calls, self.box_calls[1:])}, {87.0})
+    def test_flat_traffic_means_one_query_every_86_seconds(self):
+        self.fc.traffic.w = [1.0] * 24
+        self.assertAlmostEqual(self.fc.box_interval(self.clock()), 86.4)
+        self.fc.traffic.learn = lambda t, n: None
+        self.run_for(3600, tick=0.2)
+        gaps = [b - a for a, b in zip(self.box_calls, self.box_calls[1:])]
+        self.assertTrue(all(86 <= g <= 87 for g in gaps), gaps)
         self.assertEqual(self.circle_calls, [])
 
-    def test_a_whole_day_stays_within_the_quota(self):
-        self.run_for(86400, tick=3.0)
+    def test_busy_hours_get_more_queries_and_the_day_stays_within_the_quota(self):
+        self.fc.traffic.learn = lambda t, n: None        # keep the starting curve: these answers are tiny
+        per_hour = [0] * 24
+        self.run_for(86400, tick=2.0)
+        for t in self.box_calls:
+            per_hour[int(t % 86400 // 3600)] += 1
         self.assertLessEqual(len(self.box_calls), 1000)
-        self.assertGreater(len(self.box_calls), 950)
+        self.assertGreaterEqual(len(self.box_calls), 990)
+        self.assertGreaterEqual(per_hour[18], 55)          # afternoon Eastern: about 1 a minute
+        self.assertLessEqual(per_hour[10], 12)             # 5 am Eastern: about 1 every 7 minutes
+        self.assertGreater(per_hour[18] / per_hour[10], 4)
 
-    def test_interval_follows_the_key_in_use(self):
-        self.fc.budget.limit = 500
-        self.assertEqual(self.fc.box_interval(), 173.0)
+    def test_queries_not_sent_speed_up_the_rest_of_the_day(self):
+        self.fc.traffic.w = [1.0] * 24
+        noon = self.clock() + 43200
+        self.assertAlmostEqual(self.fc.box_interval(noon), 43.2)     # all 1,000 still left for half a day
+        self.fc.budget.used = 500
+        self.assertAlmostEqual(self.fc.box_interval(noon), 86.4)
+        self.fc.budget.used = 1000
+        self.assertEqual(self.fc.box_interval(noon), 43200)          # none left: wait for the new day
+        self.fc.budget.used = 0
+        self.assertEqual(self.fc.box_interval(noon + 43199), af.BOX_MIN_S)
+
+    def test_traffic_curve_learns_and_is_saved(self):
+        c = af.TrafficCurve()
+        t = self.clock() + 18.5 * 3600                     # the middle of 18 UTC
+        c.learn(t, 7200)
+        self.assertAlmostEqual(c.at(t), 7200)              # first answer scales the whole guess
+        self.assertAlmostEqual(c.at(t - 8 * 3600), 7200 / 6.0 * 0.9)
+        c.learn(t, 8200)
+        self.assertAlmostEqual(c.at(t), 7210)
+        d = af.TrafficCurve(); d.from_json(c.to_json())
+        self.assertTrue(d.calibrated)
+        self.assertAlmostEqual(d.at(t), 7210)
+        d.from_json({"w": [1, 2]})                         # nonsense is ignored
+        self.assertAlmostEqual(d.at(t), 7210)
+
+    def test_fixed_spacing_by_hand(self):
         self.fc.box_every_s = 60
-        self.assertEqual(self.fc.box_interval(), 60.0)
+        self.assertEqual(self.fc.box_interval(self.clock()), 60.0)
 
     def test_tracks_and_circles_learn_from_it(self):
         self.fc.step()

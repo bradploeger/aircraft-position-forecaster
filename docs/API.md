@@ -57,9 +57,9 @@ new set of forecasts every 5 seconds, and each answer is worked out for the mome
 | `forecast` | An aircraft with an FAA route. Its position is moved along that route to now (or to `lead` seconds from now). |
 | `observed` | Any other aircraft. Its position is the last one actually reported, up to 2 minutes ago, and `seen_pos` says how old it is. It is never guessed forward. |
 
-**Coverage depends on demand.** adsb.lol allows a limited number of queries a day, so the forecaster only asks about areas where people are
-using SkyTag. Elsewhere you'll see fewer aircraft, or only those with FAA data. Your own API requests are always answered, but they don't make it look
-somewhere new.
+**Coverage depends on demand.** adsb.lol allows a limited number of queries a day, so the forecaster only asks while someone has requested
+traffic in the last 15 minutes. Every traffic request counts, yours included. Each query normally covers the whole lower 48; if it falls back to
+smaller areas, those people are asking about come first.
 
 ## Endpoints
 

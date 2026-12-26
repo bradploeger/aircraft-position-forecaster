@@ -123,8 +123,8 @@ When polling circles, the forecaster only polls where someone is looking:
 
 - `feed_server.py` notes the circle each `/v2/point` or `/v2/box` request falls in (for a request inside a hub's
   40 NM terminal area, the circle that holds that whole area; otherwise the circle centred nearest it) and writes
-  `demand.json`. `/v2/all` and
-  hex/callsign/registration lookups don't count.
+  `demand.json`. `/v2/all` and hex/callsign/registration lookups have no location, so each counts a
+  little toward every circle.
 - `adsb_forecaster.py` never polls a circle with no request in the last 15 minutes, however stale its
   traffic. Among the rest it picks the biggest uncertainty reduction, weighted by how much each circle is
   being viewed. With nobody looking, it makes no queries.
@@ -210,19 +210,13 @@ that rule 19 circles would be enough; no layout of 19 or 20 meeting it was found
 
 ![Query circles](docs/query-circles.png)
 
-## SkyTag-only demand
+## Demand
 
-Only SkyTag decides where adsb.lol is queried. SkyTag sends `X-SkyTag-Auth: v1.<code>` with each
-request, where the code is an 8-digit TOTP (RFC 6238, HMAC-SHA1, 30 s steps) of a secret shared by
-every copy of the app, so it identifies no one. `feed_server.py` counts a request as demand only when
-the code is valid (one 30 s step of clock drift allowed either way). Every request is still answered.
-
-Put the secret (hex) in `/etc/adsb-forecaster.env`, which `traffic-feed.service` reads:
-
-    SKYTAG_AUTH_SECRETS=v1=<hex secret>
-
-Without it, every request counts as demand, as before. To change secrets later, release an app
-version that sends `v2.` codes and list both: `v1=<old>,v2=<new>`.
+Every traffic request counts as demand for adsb.lol data, the same whoever sends it: SkyTag, the
+Airspace 3D viewer or anyone else. A request with a location counts toward the circle it falls in;
+`/v2/all` and the hex, callsign and registration lookups have no location, so each one's count is
+spread evenly over all 21 circles. The forecaster polls whenever anyone has asked for traffic in the
+last 15 minutes (with the box query it polls the whole country; with circles, the ones asked about).
 
 ## What gets published
 

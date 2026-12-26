@@ -82,13 +82,26 @@ class DemandRecorder:
         self.written = 0.0
         self.dirty = False
 
-    def record(self, name: str):
+    def record(self, name: str, count: float = 1.0):
         now = self.clock()
         with self.lock:
-            w = self.weight.get(name, 0.0) * math.exp(-(now - self.at.get(name, now)) / DEMAND_TAU_S)
-            self.weight[name], self.at[name] = w + 1.0, now
+            self._add(name, count, now)
             self.dirty = True
         self.flush()
+
+    def record_all(self, names):
+        """One request that could be anywhere: one count, shared evenly by every circle."""
+        names = list(names)
+        now = self.clock()
+        with self.lock:
+            for name in names:
+                self._add(name, 1.0 / len(names), now)
+            self.dirty = True
+        self.flush()
+
+    def _add(self, name, count, now):
+        w = self.weight.get(name, 0.0) * math.exp(-(now - self.at.get(name, now)) / DEMAND_TAU_S)
+        self.weight[name], self.at[name] = w + count, now
 
     def snapshot(self, now=None):
         now = self.clock() if now is None else now

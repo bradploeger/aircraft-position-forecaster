@@ -93,6 +93,26 @@ class Speed(unittest.TestCase):
     def test_a_fast_jet_counts_even_over_a_short_gap(self):
         self.assertEqual(self.score(track(gs=680.0), track(NOW + 10, *ahead(680 * 10 / 3600 + 0.5))), (1, 0))
 
+    def test_the_limit_depends_on_the_type(self):
+        self.fc.info.update("abc123", {"t": "C172"}, NOW)
+        self.assertEqual(self.score(track(gs=120.0), track(NOW + 60, *ahead(8))), (0, 1))       # 480 kt
+        self.fc.info.update("abc123", {"t": "B738"}, NOW)
+        self.assertEqual(self.score(track(), track(NOW + 60, *ahead(8))), (1, 1))
+
+    def test_where_the_type_comes_from(self):
+        self.assertEqual(self.fc.max_gs("abc123"), 700.0)                    # nothing known
+        self.fc.info.update("abc123", {"category": "A7"}, NOW)
+        self.assertEqual(self.fc.max_gs("abc123"), 220.0)
+        self.fc.db = type("DB", (), {"by_hex": lambda self, hx: {"t": "PC12"}})()
+        self.assertEqual(self.fc.max_gs("abc123"), 500.0)
+        self.fc.info.update("abc123", {"t": "SR22"}, NOW)
+        self.assertEqual(self.fc.max_gs("abc123"), 300.0)
+
+    def test_each_type_is_listed_once(self):
+        types = [t for _, ts in af.GS_LIMITS.values() for t in ts.split()]
+        self.assertEqual(len(types), len(set(types)))
+        self.assertTrue(all(2 <= len(t) <= 4 for t in types))
+
     def ingest(self, old, ac):
         self.fc.tracks["abc123"] = old
         self.fc.ingest(self.fc.cands[0], {"now": NOW * 1000, "ac": [ac]}, NOW)

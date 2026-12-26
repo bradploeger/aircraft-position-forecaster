@@ -92,6 +92,23 @@ CALL_HEX_MAX_AGE_S = 3 * 3600  # callsigns are reused: forget which aircraft fle
 MAX_VR_FPM = 10000.0           # faster climbs or descents than this are data errors
 MAX_GS_KT = 700.0              # faster over the ground than this is a data error: about an airliner in the
                                # strongest jet stream. Raise it once supersonic airliners (QSSTs) are flying.
+# Slower limits for slower aircraft, by ICAO type: (kt over the ground, types). Each is the fastest of them at full
+# cruise plus a strong tailwind. Types not listed, jets above all, get MAX_GS_KT.
+GS_LIMITS = {
+    "light single": (200.0, """C120 C140 C150 C152 C162 C170 C172 C72R C175 C177 C77R C180 C185 C206 C82S P28A P28B P28R P28T
+        PA11 PA18 PA20 PA22 PA25 PA38 J3 J4 J5 AA1 AA5 DA20 DV20 DA40 BE23 BE24 BE19 CH7A CH7B CH60 HUSK ERCO L8 S108 M7 M5
+        RV12 CRUZ PIAT NAVI SIRA FDCT EV97 BL8 ST75 DHC2 A5"""),
+    "helicopter": (220.0, """R22 R44 R66 B06 B407 B429 B505 B412 B212 A109 A119 A139 A169 AS50 AS55 AS65 EC20 EC30 EC35 EC45 EC55
+        BK17 H60 H500 HUCO S76 S92 S64 H46 H47 H64 EN28 EN48 G2CA"""),
+    "fast piston": (300.0, """C182 C82R C82T T206 C210 T210 P210 SR20 SR22 S22T BE33 BE35 BE36 B36T M20P M20T PA24 PA32 P32R P32T
+        PA46 COL3 COL4 AC11 RV4 RV6 RV7 RV8 RV9 RV10 RV14 PA23 PA27 PA30 PA31 PA34 PA44 AEST BE55 BE58 B58T BE76 BE95 C303
+        C310 C320 C337 C340 C402 C404 C414 C421 DA42 DA62 P06T GA7 BN2P P68"""),
+    "turboprop": (500.0, """PC12 TBM7 TBM8 TBM9 P46T M500 M600 M700 EPIC C208 C408 BE9L BE9T BE10 BE20 BE30 B350 B190 BE99 C425 C441
+        AC90 MU2 PAY1 PAY2 PAY3 PAY4 SW2 SW3 SW4 P180 DHC3 DHC6 DHC7 DH8A DH8B DH8C DH8D AT43 AT45 AT46 AT72 AT75 AT76 SF34 SH36
+        E110 E120 D328 JS31 JS32 JS41 C130 C30J P3 AT8T AT6T"""),
+}
+GS_LIMIT_BY_TYPE = {t: kt for kt, types in GS_LIMITS.values() for t in types.split()}
+GS_LIMIT_BY_CATEGORY = {"A7": 220.0, "B1": 200.0, "B4": 200.0}   # type unknown: helicopter, glider, ultralight
 MIN_SPEED_GAP_S = 5.0          # fixes closer together than this can't tell how fast an aircraft is going
 LANDED_GRACE_S = 120.0         # keep an aircraft this long after its forecast landing (same as feed_server.py)
 LOST_LOW_S = 90.0              # last seen this low next to an airport: assume it landed after this long
@@ -326,7 +343,7 @@ class ErrorModel:
         self.n = {p: np.zeros(self.NBINS) for p in PHASES}
         # ab[class] = [mse_route, mse_dr, n]   (forecasts at least 60 s old)
         self.ab = {"enroute": [0.0, 0.0, 0], "terminal": [0.0, 0.0, 0]}
-        # samples dropped as bad data: faster than MAX_GS_KT, or more than MAX_SIGMA off
+        # samples dropped as bad data: faster than its type can go, or more than MAX_SIGMA off
         self.dropped = {p: {"speed": 0, "sigma": 0} for p in PHASES}
         self.far_share = {p: np.zeros(self.NBINS) for p in PHASES}   # recent share beyond MAX_SIGMA
 
@@ -704,7 +721,8 @@ def sane_vr(vr, limit=MAX_VR_FPM):
 def speed_between(old, t, lat, lon):
     """Ground speed (kt) from the last fix to a new one, for reports without a speed. The new fix can be only
     moments after the last, or even before it when that was a radar fix: then, and when the answer is
-    impossible, the last known speed is kept."""
+    impossible, the last known speed is kept. The limit is MAX_GS_KT for every type: some jets are listed as
+    helicopters or light singles, and their forecasts shouldn't be slowed for it."""
     dt = t - old.t
     if dt >= MIN_SPEED_GAP_S:
         gs = float(haversine_nm(old.lat, old.lon, lat, lon)) / dt * 3600
@@ -1141,6 +1159,18 @@ class Forecaster:
                 out.pop(k, None)
         return out
 
+    def max_gs(self, hx, flight="") -> float:
+        """The fastest this aircraft could cover the ground (kt), from its type: see GS_LIMITS."""
+        inf = self.info.get(hx)
+        t = inf.get("t")
+        if not t and self.db is not None and not hx.startswith("~"):
+            t = (self.db.by_hex(hx) or {}).get("t")
+        if not t and self.swim is not None:
+            t = getattr(self.swim.plan_for(None if hx.startswith("~") else hx, flight), "actype", None)
+        if t:
+            return GS_LIMIT_BY_TYPE.get(t, MAX_GS_KT)
+        return GS_LIMIT_BY_CATEGORY.get(inf.get("category"), MAX_GS_KT)
+
     # -- API
     @property
     def budget(self) -> QueryBudget:
@@ -1453,7 +1483,7 @@ class Forecaster:
     def _learn(self, samples):
         """Score past forecasts against new positions, in large batches: many small ones cost far more.
         Samples no real flight could give are left out: where getting from the old fix to the new one, or to
-        the forecast, takes more than MAX_GS_KT."""
+        the forecast, takes more speed than its type of aircraft has (max_gs)."""
         if samples and not self.to_learn:
             self.learn_since = self.clock()
         self.to_learn += samples
@@ -1468,7 +1498,8 @@ class Forecaster:
         plat, plon, _ = self.predict(olds, tt)
         errs = haversine_nm(plat, plon, tlat, tlon)
         olat = np.array([o.lat for o in olds]); olon = np.array([o.lon for o in olds])
-        reach = MAX_GS_KT * (tt - np.array([o.t for o in olds])) / 3600.0 + self.SPEED_MARGIN_NM
+        limit = np.array([self.max_gs(o.hex, o.flight) for o in olds])
+        reach = limit * (tt - np.array([o.t for o in olds])) / 3600.0 + self.SPEED_MARGIN_NM
         possible = (haversine_nm(olat, olon, tlat, tlon) <= reach) & (haversine_nm(olat, olon, plat, plon) <= reach)
         for o, t1, e, ok in zip(olds, tt, errs, possible):
             if ok:

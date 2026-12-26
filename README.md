@@ -114,8 +114,12 @@ that file is missing at startup, the first request waits 20 s.
 Forecasts are scored when an aircraft is seen again. Two kinds of samples are left out, so that a few bad
 reports can't swamp the figures:
 
-- **Impossible speed**: getting from the old fix to the new one, or to the forecast, takes more than 700 knots
-  (`MAX_GS_KT`), with 1 NM to spare for position and timing errors.
+- **Impossible speed**: getting from the old fix to the new one, or to the forecast, takes more speed than that
+  type of aircraft has, with 1 NM to spare for position and timing errors. The limits are over the ground, so
+  they leave room for a tailwind (`GS_LIMITS`): 200 knots for light singles such as a Cessna 172, 220 for
+  helicopters, 300 for fast piston singles and piston twins, 500 for turboprops, and 700 (`MAX_GS_KT`) for jets
+  and every type not listed. With no type, the ADS-B category picks out helicopters, gliders and ultralights.
+  A few jets carry the wrong type (a "helicopter" at 43,000 ft); their samples are skipped too.
 - **Over 5 sigma off** (`ErrorModel.MAX_SIGMA`), by the figure learned for that phase and age, which counts as no
   less than the built-in starting value. If more than 2% of recent samples are that far off, they're kept: then
   it's the forecasts that got worse, and the figure has to show it.

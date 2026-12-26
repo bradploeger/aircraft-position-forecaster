@@ -559,7 +559,7 @@ def render(doc):
         parts.append('<section><h2>Error model</h2>'
                      '<p class="sub">How far off a forecast is, by how long since the aircraft\'s last ADS-B fix (RMS, learned when '
                      'aircraft are seen again; small figures are samples). Skipped: samples left out as bad data, because '
-                     'they need more than 700 knots or are over 5 sigma off. Radar: how far SWIM radar fixes are from ADS-B fixes '
+                     'they need more speed than the type of aircraft has or are over 5 sigma off. Radar: how far SWIM radar fixes are from ADS-B fixes '
                      'at the same moment, and the ADS-B age that is as far off.</p>'
                      '<table><thead><tr><th>Flight phase</th><th class="num">1 min</th><th class="num">5 min</th><th class="num">10 min</th>'
                      f'<th class="num">15 min</th><th class="num">Skipped</th><th class="num">Radar error</th><th class="num">Radar worth</th></tr></thead><tbody>{"".join(rows)}</tbody></table>'

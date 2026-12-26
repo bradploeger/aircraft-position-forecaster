@@ -107,7 +107,7 @@ This made-up example shows both kinds (`/v2/point/40.7/-73.9/40`):
 {
   "ac": [
     {
-      "hex": "a1b2c3", "type": "forecast", "flight": "DAL1482", "r": "N301DN", "t": "A321", "desc": "AIRBUS A-321",
+      "id": "a1b2c3-N301DN-A321", "hex": "a1b2c3", "type": "forecast", "flight": "DAL1482", "r": "N301DN", "t": "A321", "desc": "AIRBUS A-321",
       "ownOp": "Delta Air Lines", "squawk": "2214", "category": "A3",
       "lat": 40.75976, "lon": -73.95051, "alt_baro": 9005, "dep": "KLGA", "arr": "KATL",
       "gs": 402.5, "track": 241.3, "baro_rate": 1250, "seen_pos": 4.5, "seen": 4.5,
@@ -115,7 +115,7 @@ This made-up example shows both kinds (`/v2/point/40.7/-73.9/40`):
       "dst": 4.26, "dir": 327.4
     },
     {
-      "hex": "a4d5e6", "type": "observed", "flight": "N172SP", "r": "N172SP", "t": "C172", "desc": "CESSNA 172 Skyhawk",
+      "id": "a4d5e6-N172SP-C172", "hex": "a4d5e6", "type": "observed", "flight": "N172SP", "r": "N172SP", "t": "C172", "desc": "CESSNA 172 Skyhawk",
       "squawk": "1200", "category": "A1", "lat": 40.8123, "lon": -73.7011, "alt_baro": 2400,
       "gs": 98.0, "track": 15.0, "baro_rate": 0, "seen_pos": 11.3, "seen": 11.3, "dst": 11.28, "dir": 53.2
     }
@@ -125,12 +125,13 @@ This made-up example shows both kinds (`/v2/point/40.7/-73.9/40`):
 }
 ```
 
-**A field is left out when its value isn't known**, so check before you use one. Only `type`, `lat`, `lon`, `alt_baro`, `seen` and
+**A field is left out when its value isn't known**, so check before you use one. Only `id`, `type`, `lat`, `lon`, `alt_baro`, `seen` and
 `seen_pos` are always there.
 
 | Field | Meaning |
 |---|---|
-| `hex` | ICAO 24-bit address, lower case. Missing when an aircraft is known only from FAA data |
+| `id` | Identifier to tell aircraft apart: ICAO address, registration and type, such as `a1b2c3-N301DN-A321`, with `?` for what isn't known. Without an address it starts with `~` and the callsign. It stays the same while the aircraft is tracked |
+| `hex` | ICAO 24-bit address, lower case. Missing when an aircraft is known only from FAA data, or when the FAA lists it under another aircraft's address |
 | `type` | `forecast` or `observed` ([above](#how-it-works)) |
 | `flight` | Callsign |
 | `r`, `t`, `desc` | Registration, ICAO type code, and type in words |

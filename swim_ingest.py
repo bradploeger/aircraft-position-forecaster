@@ -378,6 +378,10 @@ class FlightPlanStore:
 
     def get(self, callsign=None, hx=None):
         with self.lock:
+            if hx and callsign:                    # two flights can be filed under one address: this one's own first
+                fp = self.by_call.get(callsign.strip().upper())
+                if fp and not fp.closed and fp.hex == hx:
+                    return fp
             if hx and hx in self.hex_index:
                 fp = self.by_call.get(self.hex_index[hx])
                 if fp and not fp.closed:

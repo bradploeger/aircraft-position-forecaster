@@ -37,7 +37,7 @@ Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
   /v2/clouds/us/at/{id}                 one picture from the loop (id like 20261225T1931Z), binary like /v2/clouds/us
   /v2/maps/us/{name}                    national surface maps from airport reports, rebuilt every 30 minutes, binary:
                                         see maps.py. name: temp, temp-elevation, feels-like, dew-point,
-                                        humidity, feel, pressure, wind, and winds-aloft (from the GFS model
+                                        humidity, feel, hug, pressure, wind, and winds-aloft (from the GFS model
                                         every 6 hours: wind and temperature at seven levels, see aloft.py).
                                         503 until the first maps are built
   /health                               feed age and counts (for monitoring)

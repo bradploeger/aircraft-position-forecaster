@@ -11,6 +11,7 @@ them into five maps, served at /v2/maps/us/{name} and, with object storage on, p
   dew-point       dew point at the ground's real elevation (0.1 degree)
   humidity        relative humidity at the ground's real elevation, in percent (0.1 degree)
   feel            what it feels like in words: the category numbers in the header's "categories" (0.1 degree)
+  hug             the HUG: the weather overall, 1 (dreadful) to 13 (perfect), with words for each in "words" (0.1 degree)
   pressure        sea-level pressure from the altimeter settings, in millibars (0.2 degree)
   wind            surface wind, east and north components in knots (0.2 degree)
 
@@ -177,6 +178,45 @@ def feel(feels_f, dew_f):
     return cat
 
 
+# ---- the HUG: one number for the weather overall, 1 to 13, 13 being perfect
+# Starts at 13 and loses points for what makes being outside worse; see hug_weather() and hug().
+HUG_WORDS = ["dreadful", "dreadful", "miserable", "miserable", "nasty", "unpleasant", "meh", "fair", "decent",
+             "nice", "lovely", "beautiful", "perfect"]
+# Present weather (METAR codes) -> points lost; the worst one counts
+WX_POINTS = [("TS", 5), ("FZRA", 5), ("FZDZ", 4), ("+SN", 5), ("BLSN", 4), ("PL", 4), ("GR", 5), ("GS", 3), ("+RA", 4),
+             ("SN", 3), ("RA", 3), ("-SN", 2), ("SG", 2), ("-RA", 2), ("DZ", 1.5), ("UP", 2), ("SH", 2), ("FG", 1.5),
+             ("SS", 3), ("DS", 3), ("FC", 6), ("SQ", 3), ("HZ", 0.5), ("FU", 1), ("BR", 0.5)]
+
+
+def hug_weather(o):
+    """Points a station's report loses for its weather, sky, visibility and gusts (not temperature or steady wind,
+    which come from the maps)."""
+    wx = (o.get("wx") or "").split()
+    lose = max([p for w in wx for code, p in WX_POINTS if (w == code or (code in w and not code.startswith(("-", "+"))))
+                and not (code in ("RA", "SN") and w.startswith("-"))] or [0])
+    sky = o.get("sky")
+    lose += {None: 0, 0: 0, 1: 0, 2: 0.2, 3: 0.6, 4: 1.2}[sky]
+    vis = o.get("vis_mi")
+    if vis is not None:
+        lose += 2 if vis < 0.5 else 1.2 if vis < 1 else 0.6 if vis < 3 else 0.2 if vis < 5 else 0
+    g = o.get("gust_kt")
+    if g:
+        lose += min(max(g - 22, 0) / 8, 2)
+    return min(lose, 9)
+
+
+def hug(feels_f, dew_f, wind_mph, weather):
+    """The HUG, 1-13 (NaN where feels_f is). weather: hug_weather() spread over the grid."""
+    cold, hot = np.maximum(65 - feels_f, 0), np.maximum(feels_f - 78, 0)
+    temp = np.minimum(cold / 9 + (cold > 40) * (cold - 40) / 10, 10) + np.minimum(hot / 5 + (hot > 25) * (hot - 25) / 5, 10)
+    muggy = np.clip((dew_f - 62) / 4, 0, 2.5)
+    wind = np.clip((wind_mph - 12) / 7, 0, 3)
+    score = 13 - temp - muggy - wind - np.nan_to_num(weather)
+    out = np.clip(np.rint(score), 1, 13)
+    out[np.isnan(feels_f)] = np.nan
+    return out
+
+
 def humidity(t_c, dew_c):
     """Relative humidity in percent (Magnus formula)."""
     dew_c = np.minimum(dew_c, t_c)
@@ -252,10 +292,18 @@ def build(obs, when, elev_km=None):
                 head = json.loads(body[4:4 + n]); head["categories"] = CATEGORIES
                 h = json.dumps(head, separators=(",", ":")).encode()
                 out["feel"] = struct.pack("<I", len(h)) + h + body[4 + n:]
+                hrows = [o for o in obs if o.get("temp_c") is not None]
+                weather = spread(FINE, np.array([o["lat"] for o in hrows]), np.array([o["lon"] for o in hrows]),
+                                 np.array([hug_weather(o) for o in hrows]))
+                body = pack(FINE, [("hug", hug(feels, dew_f, mph, weather))], "HUG", 0, 1, when, len(hrows))
+                n = struct.unpack("<I", body[:4])[0]
+                head = json.loads(body[4:4 + n]); head["words"] = HUG_WORDS
+                h = json.dumps(head, separators=(",", ":")).encode()
+                out["hug"] = struct.pack("<I", len(h)) + h + body[4 + n:]
     return out
 
 
-NAMES = ("temp", "temp-elevation", "feels-like", "dew-point", "humidity", "feel", "pressure", "wind")
+NAMES = ("temp", "temp-elevation", "feels-like", "dew-point", "humidity", "feel", "hug", "pressure", "wind")
 
 
 class Maps:

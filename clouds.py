@@ -67,6 +67,9 @@ def _table(text):
     return col, rows
 
 
+SKY = {"SKC": 0, "CLR": 0, "NSC": 0, "NCD": 0, "FEW": 1, "SCT": 2, "BKN": 3, "OVC": 4, "VV": 4}
+
+
 def _num(v):
     try:
         return float(v)
@@ -76,11 +79,13 @@ def _num(v):
 
 def surface(text, now=None):
     """Surface readings from a metars.cache.csv file, newest report per station, for the national maps (maps.py):
-    [{"lat", "lon", "elev_m", "temp_c", "dew_c", "wind_dir", "wind_kt", "altim_inhg"}, ...]. A reading the report
-    doesn't give is None. wind_dir is None for variable wind."""
+    [{"lat", "lon", "elev_m", "temp_c", "dew_c", "wind_dir", "wind_kt", "altim_inhg", "gust_kt", "vis_mi", "wx", "sky"}, ...].
+    A reading the report doesn't give is None. wind_dir is None for variable wind. wx is the present-weather string
+    ("-RA BR", "" for none); sky is the most cover reported, 0 clear ... 4 overcast (or the sky hidden)."""
     now = time.time() if now is None else now
     col, rows = _table(text)
-    keys = ("temp_c", "dewpoint_c", "wind_dir_degrees", "wind_speed_kt", "altim_in_hg", "elevation_m")
+    keys = ("temp_c", "dewpoint_c", "wind_dir_degrees", "wind_speed_kt", "altim_in_hg", "elevation_m", "wind_gust_kt",
+            "visibility_statute_mi", "wx_string", "raw_text")
     idx = [col[k] for k in ("station_id", "observation_time", "latitude", "longitude")] + [col.get(k) for k in keys]
     out = {}
     for r in rows:
@@ -94,13 +99,19 @@ def surface(text, now=None):
             continue
         if sid in out and out[sid][0] >= t:
             continue
-        tc, dc, wd, wk, al, el = (_num(r[i]) if i is not None and i < len(r) else None for i in idx[4:])
+        tc, dc, wd, wk, al, el, gk = (_num(r[i]) if i is not None and i < len(r) else None for i in idx[4:11])
+        vis, wx, raw = (r[i] if i is not None and i < len(r) else "" for i in idx[11:])
+        vis = _num(vis.strip().rstrip("+"))
+        sky = max([SKY[m] for m in re.findall(r"\b(SKC|CLR|NSC|NCD|FEW|SCT|BKN|OVC|VV)\d*", raw.split(" RMK")[0])] or [None], key=lambda v: -1 if v is None else v)
         ob = {"lat": lat, "lon": lon, "elev_m": el if el is not None and -500 < el < 5000 else None,
               "temp_c": tc if tc is not None and -60 < tc < 60 else None,
               "dew_c": dc if dc is not None and -70 < dc < 40 else None,
               "wind_dir": wd if wd is not None and 0 <= wd <= 360 else None,
               "wind_kt": wk if wk is not None and 0 <= wk < 150 else None,
-              "altim_inhg": al if al is not None and 27.5 < al < 31.5 else None}
+              "altim_inhg": al if al is not None and 27.5 < al < 31.5 else None,
+              "gust_kt": gk if gk is not None and 0 < gk < 200 else None,
+              "vis_mi": vis if vis is not None and 0 <= vis <= 100 else None,
+              "wx": wx.strip(), "sky": sky}
         out[sid] = (t, ob)
     return [ob for _, ob in out.values()]
 

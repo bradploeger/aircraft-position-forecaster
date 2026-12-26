@@ -110,6 +110,8 @@ def test_build_makes_every_map():
     assert h["units"] == "%" and 0 < np.nanmin(v) and np.nanmax(v) <= 100
     h, v = decode(out["feel"])
     assert len(h["categories"]) == 11 and 1 <= np.nanmin(v) and np.nanmax(v) <= 11
+    h, v = decode(out["hug"])
+    assert len(h["words"]) == 13 and 1 <= np.nanmin(v) and np.nanmax(v) <= 13
     h, v = decode(out["temp"])
     assert h["units"] == "F" and np.nanmin(v) >= 23 - 1 and np.nanmax(v) <= 77 + 1
 
@@ -124,3 +126,22 @@ def test_maps_class_publishes_and_waits_for_reports():
     rng = np.random.default_rng(3)
     C.surface = [obs(30 + rng.uniform(0, 18), -120 + rng.uniform(0, 45), 10) for _ in range(80)]
     assert m.build() and set(got) >= {"temp", "pressure", "wind"} and gzip.decompress(got["temp"])[:4]
+
+
+def test_surface_reads_the_sky_and_weather():
+    now = time.time()
+    t = csv_text([("KSTL", 38.75, -90.37, 5.0, -1.0, 270, 12, 30.01, 172)], now)
+    t = t.replace("KSTL CLR,KSTL", "KSTL 261651Z 27012G28KT 2SM -RA BR FEW008 BKN015 OVC030 RMK AO2 SLP123,KSTL").replace(",10+,", ",2,")
+    t = t.replace(",30.01,,,,,,,,,,,CLR,", ",30.01,,,,,,,,,,-RA BR,BKN,")
+    o = clouds.surface(t, now)[0]
+    assert o["sky"] == 4 and o["vis_mi"] == 2 and o["wx"] == "-RA BR"
+
+
+def test_hug():
+    assert maps.hug_weather({}) == 0
+    assert maps.hug_weather({"wx": "TSRA", "sky": 4}) > maps.hug_weather({"wx": "-RA", "sky": 4}) > maps.hug_weather({"sky": 4}) > 0
+    h = lambda f, d=40, w=5, x=0: maps.hug(np.array([float(f)]), np.array([float(d)]), np.array([float(w)]), np.array([float(x)]))[0]
+    assert h(72) == 13                                  # 72 F, dry, light wind, clear: perfect
+    assert h(72, x=5) < h(72) and h(72, w=30) < h(72) and h(72, d=72) < h(72)
+    assert h(-25, w=25) == 1 and h(118, d=78) == 1
+    assert np.isnan(maps.hug(np.array([np.nan]), np.zeros(1), np.zeros(1), np.zeros(1))[0])

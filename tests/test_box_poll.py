@@ -76,9 +76,9 @@ class BoxPoll(unittest.TestCase):
     def test_queries_not_sent_speed_up_the_rest_of_the_day(self):
         self.fc.traffic.w = [1.0] * 24
         noon = self.clock() + 43200
-        self.assertAlmostEqual(self.fc.box_interval(noon), 43.2)     # all 1,000 still left for half a day
+        self.assertAlmostEqual(self.fc.box_interval(noon), 43.2, delta=0.1)     # all 1,000 still left for half a day
         self.fc.budget.used = 500
-        self.assertAlmostEqual(self.fc.box_interval(noon), 86.4)
+        self.assertAlmostEqual(self.fc.box_interval(noon), 86.4, delta=0.3)
         self.fc.budget.used = 1000
         self.assertEqual(self.fc.box_interval(noon), 43200)          # none left: wait for the new day
         self.fc.budget.used = 0

@@ -546,7 +546,9 @@ def render(doc):
             rd = (f.get("radar") or {}).get(p) or {}
             radar = f'{rd["rms_nm"]:.2f} nm<span class="n">{rd["n"]:,}</span>' if rd.get("n") else "–"
             pooled = '<span class="n">from all phases</span>' if not rd.get("n") else ""
-            rows.append(f'<tr><td>{name}</td>{"".join(cells)}<td class="num">{radar}</td>'
+            dr = (f.get("error_dropped") or {}).get(p)
+            skipped = f'{dr["speed"] + dr["sigma"]:,}' if dr else "–"
+            rows.append(f'<tr><td>{name}</td>{"".join(cells)}<td class="num">{skipped}</td><td class="num">{radar}</td>'
                         f'<td class="num">{_age(rd.get("equivalent_age_s"))}{pooled}</td></tr>')
         ab = []
         for k, v in (f.get("ab") or {}).items():
@@ -556,10 +558,11 @@ def render(doc):
                           f'{v["route_nm"]:.2f} nm, dead reckoning {v["dr_nm"]:.2f} nm ({v["n"]:,} forecasts), {verdict}.</li>')
         parts.append('<section><h2>Error model</h2>'
                      '<p class="sub">How far off a forecast is, by how long since the aircraft\'s last ADS-B fix (RMS, learned when '
-                     'aircraft are seen again; small figures are samples). Radar: how far SWIM radar fixes are from ADS-B fixes '
+                     'aircraft are seen again; small figures are samples). Skipped: samples left out as bad data, because '
+                     'they need more speed than the type of aircraft has or are over 5 sigma off. Radar: how far SWIM radar fixes are from ADS-B fixes '
                      'at the same moment, and the ADS-B age that is as far off.</p>'
                      '<table><thead><tr><th>Flight phase</th><th class="num">1 min</th><th class="num">5 min</th><th class="num">10 min</th>'
-                     f'<th class="num">15 min</th><th class="num">Radar error</th><th class="num">Radar worth</th></tr></thead><tbody>{"".join(rows)}</tbody></table>'
+                     f'<th class="num">15 min</th><th class="num">Skipped</th><th class="num">Radar error</th><th class="num">Radar worth</th></tr></thead><tbody>{"".join(rows)}</tbody></table>'
                      + (f'<ul class="ab">{"".join(ab)}</ul>' if ab else "") + '</section>')
     parts.append(requests_section(doc.get("requests")))
     # --- MSCLO

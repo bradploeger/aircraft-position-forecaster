@@ -90,6 +90,9 @@ BOX_CHECK_S = 1.0                      # how often the age sum is added up while
 AIRCRAFT_DB_URL = "https://github.com/wiedehopf/tar1090-db/raw/refs/heads/csv/aircraft.csv.gz"
 CALL_HEX_MAX_AGE_S = 3 * 3600  # callsigns are reused: forget which aircraft flew one after this long
 MAX_VR_FPM = 10000.0           # faster climbs or descents than this are data errors
+MAX_GS_KT = 700.0              # faster over the ground than this is a data error: about an airliner in the
+                               # strongest jet stream. Raise it once supersonic airliners (QSSTs) are flying.
+MIN_SPEED_GAP_S = 5.0          # fixes closer together than this can't tell how fast an aircraft is going
 LANDED_GRACE_S = 120.0         # keep an aircraft this long after its forecast landing (same as feed_server.py)
 LOST_LOW_S = 90.0              # last seen this low next to an airport: assume it landed after this long
 GROUND_COAST_S = 15.0          # taxiing aircraft are not moved further ahead than this
@@ -314,19 +317,39 @@ class ErrorModel:
     NBINS = MAX_STALE_S // BIN_S + 1
     MIN_SAMPLES = 30
     AB_MIN = 100               # samples before the A/B result is trusted
+    MAX_SIGMA = 5.0            # samples further off than this many sigma are dropped ...
+    MAX_DROP_SHARE = 0.02      # ... unless this share of a bin's recent samples would be: then it's the forecasts
+                               # that got worse, not a few bad samples, and sigma has to be free to grow
 
     def __init__(self):
         self.mse = {p: np.zeros(self.NBINS) for p in PHASES}
         self.n = {p: np.zeros(self.NBINS) for p in PHASES}
         # ab[class] = [mse_route, mse_dr, n]   (forecasts at least 60 s old)
         self.ab = {"enroute": [0.0, 0.0, 0], "terminal": [0.0, 0.0, 0]}
+        # samples dropped as bad data: faster than MAX_GS_KT, or more than MAX_SIGMA off
+        self.dropped = {p: {"speed": 0, "sigma": 0} for p in PHASES}
+        self.far_share = {p: np.zeros(self.NBINS) for p in PHASES}   # recent share beyond MAX_SIGMA
 
     def prior_sigma(self, phase, age):
         s0, a, b = PRIOR[phase]
         return s0 + a * age + b * age ** 2
 
+    def _is_outlier(self, phase, i, err_nm):
+        """More than MAX_SIGMA off, by the bin's own learned sigma. That is never taken as less than the prior,
+        so dropping samples can't shrink the limit step by step until good ones are dropped too."""
+        if self.n[phase][i] < self.MIN_SAMPLES:
+            return False
+        sigma = max(math.sqrt(self.mse[phase][i]), self.prior_sigma(phase, (i + 0.5) * self.BIN_S))
+        far = err_nm > self.MAX_SIGMA * sigma
+        share = self.far_share[phase]
+        share[i] += 0.002 * (far - share[i])
+        return bool(far and share[i] <= self.MAX_DROP_SHARE)
+
     def update(self, phase, age, err_nm):
         i = min(int(age // self.BIN_S), self.NBINS - 1)
+        if self._is_outlier(phase, i, err_nm):
+            self.dropped[phase]["sigma"] += 1
+            return
         self.n[phase][i] += 1
         w = max(1.0 / self.n[phase][i], 0.01)
         self.mse[phase][i] += w * (err_nm ** 2 - self.mse[phase][i])
@@ -378,7 +401,8 @@ class ErrorModel:
         return " ".join(rows) or "(not enough re-observations yet)"
 
     def to_json(self):
-        return {"bins": {p: {"mse": self.mse[p].tolist(), "n": self.n[p].tolist()} for p in PHASES}, "ab": self.ab}
+        return {"bins": {p: {"mse": self.mse[p].tolist(), "n": self.n[p].tolist()} for p in PHASES}, "ab": self.ab,
+                "dropped": self.dropped}
 
     def from_json(self, d):
         bins = d.get("bins", d)          # version-1 files stored bins at top level
@@ -388,6 +412,9 @@ class ErrorModel:
         for k, v in (d.get("ab") or {}).items():
             if k in self.ab and len(v) == 3:
                 self.ab[k] = [float(v[0]), float(v[1]), int(v[2])]
+        for p, v in (d.get("dropped") or {}).items():
+            if p in self.dropped:
+                self.dropped[p] = {k: int(v.get(k, 0)) for k in ("speed", "sigma")}
 
 
 class RadarModel:
@@ -672,6 +699,18 @@ except ImportError:
 def sane_vr(vr, limit=MAX_VR_FPM):
     """Vertical rates no aircraft holds are data glitches: treat as level."""
     return float(vr) if abs(vr) <= limit else 0.0
+
+
+def speed_between(old, t, lat, lon):
+    """Ground speed (kt) from the last fix to a new one, for reports without a speed. The new fix can be only
+    moments after the last, or even before it when that was a radar fix: then, and when the answer is
+    impossible, the last known speed is kept."""
+    dt = t - old.t
+    if dt >= MIN_SPEED_GAP_S:
+        gs = float(haversine_nm(old.lat, old.lon, lat, lon)) / dt * 3600
+        if gs <= MAX_GS_KT:
+            return gs
+    return min(old.gs, MAX_GS_KT)
 
 
 # ----------------------------------------------------------------------------- aircraft info
@@ -1409,8 +1448,12 @@ class Forecaster:
             hist.append(replace(tr, hist=None))
         tr.hist = hist
 
+    SPEED_MARGIN_NM = 1.0      # position and timestamp errors, which matter most over a few seconds
+
     def _learn(self, samples):
-        """Score past forecasts against new positions, in large batches: many small ones cost far more."""
+        """Score past forecasts against new positions, in large batches: many small ones cost far more.
+        Samples no real flight could give are left out: where getting from the old fix to the new one, or to
+        the forecast, takes more than MAX_GS_KT."""
         if samples and not self.to_learn:
             self.learn_since = self.clock()
         self.to_learn += samples
@@ -1424,10 +1467,16 @@ class Forecaster:
         tlat = np.array([n.lat for _, n in samples]); tlon = np.array([n.lon for _, n in samples])
         plat, plon, _ = self.predict(olds, tt)
         errs = haversine_nm(plat, plon, tlat, tlon)
-        for o, t1, e in zip(olds, tt, errs):
-            self.err.update(o.phase, t1 - o.t, float(e))
+        olat = np.array([o.lat for o in olds]); olon = np.array([o.lon for o in olds])
+        reach = MAX_GS_KT * (tt - np.array([o.t for o in olds])) / 3600.0 + self.SPEED_MARGIN_NM
+        possible = (haversine_nm(olat, olon, tlat, tlon) <= reach) & (haversine_nm(olat, olon, plat, plon) <= reach)
+        for o, t1, e, ok in zip(olds, tt, errs, possible):
+            if ok:
+                self.err.update(o.phase, t1 - o.t, float(e))
+            else:
+                self.err.dropped[o.phase]["speed"] += 1
         # A/B: for states that had a route, score both methods on the same truth
-        idx = [i for i, o in enumerate(olds) if o.route is not None and tt[i] - o.t >= 60]
+        idx = [i for i, o in enumerate(olds) if o.route is not None and tt[i] - o.t >= 60 and possible[i]]
         if idx:
             sub = [olds[i] for i in idx]
             ra, ro, _ = self.predict(sub, tt[idx], force="route")
@@ -1469,9 +1518,9 @@ class Forecaster:
             if gs is None or trk is None:
                 if old is None:
                     continue
-                dtt = max(t_fix - old.t, 1)
-                gs = float(haversine_nm(old.lat, old.lon, lat, lon)) / dtt * 3600
-                trk = bearing(old.lat, old.lon, lat, lon)
+                gs = speed_between(old, t_fix, lat, lon) if gs is None else gs
+                if trk is None:
+                    trk = bearing(old.lat, old.lon, lat, lon) if t_fix - old.t >= MIN_SPEED_GAP_S else old.trk
             vr = sane_vr(a.get("geom_rate", a.get("baro_rate")) or 0.0)
             sel = a.get("nav_altitude_fms", a.get("nav_altitude_mcp"))
             turn = a.get("track_rate")
@@ -1962,6 +2011,7 @@ class Forecaster:
                 "watched": bool(self.demand) or not self.demand_path or self.must_send(now),
             },
             "error_model": err,
+            "error_dropped": self.err.dropped,
             "ab": {k: {"route_nm": round(math.sqrt(r), 3), "dr_nm": round(math.sqrt(d), 3), "n": n,
                        "route_on": self.err.route_better(k)} for k, (r, d, n) in self.err.ab.items()},
             "radar": {p: {"rms_nm": round(math.sqrt(self.radar.mse[p]), 3), "n": self.radar.n[p],

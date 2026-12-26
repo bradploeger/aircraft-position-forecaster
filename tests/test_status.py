@@ -41,6 +41,7 @@ class ForecasterStatus(unittest.TestCase):
         self.assertEqual((q["today"], q["limit"], q["mode"]), (3, 1000, "box"))
         self.assertEqual(set(d["error_model"]), set(af.PHASES))
         self.assertEqual(d["error_model"]["cruise"]["5"], [None, 0])        # nothing learned yet
+        self.assertEqual(d["error_dropped"]["cruise"], {"speed": 0, "sigma": 0})
         self.assertEqual(d["radar"]["cruise"]["equivalent_age_s"], af.SWIM_PREFER_S)
 
     def test_queries_are_logged_both_ways(self):

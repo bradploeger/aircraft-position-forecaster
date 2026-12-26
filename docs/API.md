@@ -83,6 +83,7 @@ All are `GET` and return JSON. A trailing slash is allowed.
 | `/v2/clouds/us/frames` | The last eight hours of national cloud pictures, and how the weather is moving. See [The loop](#the-loop) |
 | `/v2/clouds/us/at/{id}` | One of those pictures |
 | `/health` | Whether the feed is fresh, and how many aircraft it holds |
+| `/v2/status` | The server's own status as JSON: aircraft counts over 24 hours, adsb.lol queries, the error model, and the state of each MSCLO product. `/status` shows it as a page |
 
 - Latitude and longitude are decimal degrees; west and south are negative. Write them as plain numbers (`40.7`, not `4.07e1`).
 - **Locations are rounded to 0.1°** for [privacy](#privacy), and the radius is widened by 4.5 nm so nothing near you is missed. You can get

@@ -48,6 +48,8 @@ Files
   aircraft_db.sqlite     type / registration / LADD flag per airframe (downloaded, refreshed weekly)
   swim_plans.json        flight plan cache (written by swim_ingest.py)
   demand.json            read only: which circles are being viewed (written by feed_server.py)
+  status.json            aircraft counts and queries over the last 24 hours, error model figures (written every
+                         minute; feed_server.py shows it at /status)
 
 Requires: Python 3.9+, numpy; for SWIM also solace-pubsubplus.
 Run:  python3 adsb_forecaster.py          (python3 adsb_forecaster.py --help for options)
@@ -121,6 +123,9 @@ OBSERVED_MAX_S = 120.0         # aircraft without FAA route data: published at t
 SWIM_PREFER_S = 15.0           # radar fix counted as an ADS-B fix this much older, until RadarModel has learned better
 HIST_EVERY_S = 60.0            # keep one past state per minute for forecast scoring           # use a SWIM radar position over ADS-B only if this much newer
 EARTH_NM = 3440.065
+STATUS_EVERY_S = 60.0          # status.json
+COUNT_EVERY_S = 300.0          # aircraft counts kept for the status page: one every 5 minutes ...
+STATUS_KEEP_S = 86400.0        # ... and queries and counts for this long
 
 HUB_POINTS = np.array(list(HUB_CENTERS.values()))
 
@@ -1000,6 +1005,8 @@ class Forecaster:
         self.radar = RadarModel()
         self.radar_ages = {p: SWIM_PREFER_S for p in PHASES}   # RadarModel.equivalent_age, refreshed each minute
         self.radar_ages_t = -1e9
+        self.query_log = deque()               # (time, "box" or "circle", answered) for the last 24 hours
+        self.count_log = deque()               # (time, by ADS-B, by radar) every COUNT_EVERY_S for the last 24 hours
         self.to_learn, self.learn_since = [], 0.0      # (past state, new fix) pairs waiting to be scored
         self.clock = clock
         self.fetch = fetch or self._fetch_http
@@ -1583,7 +1590,8 @@ class Forecaster:
                 "error_model": self.err.to_json(),
                 "rate": self.rate.to_json(), "budget": self.access[0].budget.to_json(),
                 "other_budgets": {a.name: a.budget.to_json() for a in self.access[1:]},
-                "traffic": self.traffic.to_json(), "radar": self.radar.to_json()}
+                "traffic": self.traffic.to_json(), "radar": self.radar.to_json(),
+                "query_log": [list(q) for q in self.query_log], "count_log": [list(c) for c in self.count_log]}
 
     def bootstrap(self, path):
         try:
@@ -1638,6 +1646,8 @@ class Forecaster:
             a.budget.from_json((st.get("other_budgets") or {}).get(a.name) or {})
         self.traffic.from_json(st.get("traffic") or {})
         self.radar.from_json(st.get("radar") or {})
+        for name, log in (("query_log", self.query_log), ("count_log", self.count_log)):
+            log.extend(tuple(x) for x in st.get(name) or [] if isinstance(x, list) and len(x) == 3 and now - x[0] <= STATUS_KEEP_S)
         self.radar_ages_t = -1e9
         logging.info("bootstrapped %d tracks from %s (file %.0f s old)", n, path, now - gen)
         return n
@@ -1753,15 +1763,18 @@ class Forecaster:
         cand.last_attempt = now
         self.budget.spend(now)
         qlat, qlon = self.jitter(cand.lat, cand.lon)
+        ok = False
         try:
             data = self.fetch(qlat, qlon)
             n, new = self.ingest(cand, data, now)
+            ok = True
             self.rate.ok(now)
             logging.debug("query %-4s: %4d ac, %3d new | tracking %5d", cand.name, n, new, len(self.tracks))
         except urllib.error.HTTPError as e:
             self._http_error(e, now, cand.name)
         except Exception as e:
             logging.warning("query %s failed: %s", cand.name, e)
+        self.query_log.append((now, "circle", ok))
 
     def _box_step(self, now):
         """One query for the whole lower 48, when it is due."""
@@ -1777,6 +1790,7 @@ class Forecaster:
             return
         self.budget.spend(now)
         self.box_next = now + self.box_interval(now)   # a failed query is retried after a normal gap, not at once
+        ok = False
         try:
             data = self.fetch_box()
             if not isinstance(data, dict) or not isinstance(data.get("ac"), list):
@@ -1790,6 +1804,7 @@ class Forecaster:
             self.box_last, self.age_t, self.age_area = now, now, 0.0
             self.age_sum = self.age_sum_now(now)
             self.box_next = 0.0
+            ok = True
             self.rate.ok(now)
             logging.debug("query US  : %4d ac, %3d new | tracking %5d", n, new, len(self.tracks))
         except urllib.error.HTTPError as e:
@@ -1801,6 +1816,57 @@ class Forecaster:
             self._box_gone(now, str(e))
         except Exception as e:
             logging.warning("box query failed: %s", e)
+        self.query_log.append((now, "box", ok))
+
+    # -- status page
+    def note_counts(self, now):
+        """Keeps the aircraft count every COUNT_EVERY_S, and forgets counts and queries over a day old."""
+        if not self.count_log or now - self.count_log[-1][0] >= COUNT_EVERY_S:
+            radar = sum(1 for tr in self.tracks.values() if tr.src == "swim")
+            self.count_log.append((now, len(self.tracks) - radar, radar))
+        for log in (self.count_log, self.query_log):
+            while log and now - log[0][0] > STATUS_KEEP_S:
+                log.popleft()
+
+    def status_doc(self, now):
+        """What status.json holds: everything here is about the system, nothing about any user."""
+        hour0 = (now // 3600 - 23) * 3600
+        per_hour = [[hour0 + 3600 * i, 0, 0] for i in range(24)]
+        for t, _, ok in self.query_log:
+            i = int((t - hour0) // 3600)
+            if 0 <= i < 24:
+                per_hour[i][1 if ok else 2] += 1
+        day = [q for q in self.query_log if now - q[0] <= STATUS_KEEP_S]
+        radar = sum(1 for tr in self.tracks.values() if tr.src == "swim")
+        box = self.box_mode(now)
+        err = {}
+        for p in PHASES:
+            row = {}
+            for mins in (1, 5, 10, 15):
+                i = min(int(mins * 60 // self.err.BIN_S), self.err.NBINS - 1)
+                n = int(self.err.n[p][i])
+                row[str(mins)] = [round(math.sqrt(self.err.mse[p][i]), 3), n] if n >= self.err.MIN_SAMPLES else [None, n]
+            err[p] = row
+        return {
+            "generated": now,
+            "aircraft": {"tracked": len(self.tracks), "adsb": len(self.tracks) - radar, "radar": radar},
+            "history": [[round(t), a, r] for t, a, r in self.count_log],
+            "queries": {
+                "day": len(day), "failed": sum(1 for q in day if not q[2]),
+                "box": sum(1 for q in day if q[1] == "box"), "circle": sum(1 for q in day if q[1] == "circle"),
+                "per_hour": per_hour,
+                "today": self.budget.used, "limit": self.budget.limit,
+                "mode": "box" if box else "circles",
+                "every_s": round(self.box_interval(now)) if box else round(self.rate.interval, 1),
+                "position_age_s": round(self.age_sum / len(self.box_seen), 1) if box and self.box_seen else None,
+                "watched": bool(self.demand) or not self.demand_path,
+            },
+            "error_model": err,
+            "ab": {k: {"route_nm": round(math.sqrt(r), 3), "dr_nm": round(math.sqrt(d), 3), "n": n,
+                       "route_on": self.err.route_better(k)} for k, (r, d, n) in self.err.ab.items()},
+            "radar": {p: {"rms_nm": round(math.sqrt(self.radar.mse[p]), 3), "n": self.radar.n[p],
+                          "equivalent_age_s": round(self.radar_age(p), 1)} for p in PHASES},
+        }
 
     def _box_gone(self, now, why):
         self.box_off_until = now + BOX_RETRY_S
@@ -1841,7 +1907,7 @@ class Forecaster:
         os.replace(tmp, path)
 
     def run(self, out_path="positions.json", lead_s=0.0, bootstrap=True, info_path="aircraft_info.json",
-            public_path="public_positions.json", feed_path="feed.npz"):
+            public_path="public_positions.json", feed_path="feed.npz", status_path="status.json"):
         self.db = AircraftDB()
         self.db.housekeeping(self.clock())
         if bootstrap:
@@ -1855,7 +1921,7 @@ class Forecaster:
         import signal
         signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
         try:
-            self._loop(out_path, lead_s, info_path, public_path, feed_path)
+            self._loop(out_path, lead_s, info_path, public_path, feed_path, status_path)
         except KeyboardInterrupt:
             logging.info("shutting down")
         finally:
@@ -1863,10 +1929,10 @@ class Forecaster:
             if self.swim is not None:
                 self.swim.stop()
 
-    def _loop(self, out_path, lead_s, info_path, public_path, feed_path="feed.npz"):
+    def _loop(self, out_path, lead_s, info_path, public_path, feed_path="feed.npz", status_path="status.json"):
         next_t = self.clock()
         last_info_save = last_log = self.clock()
-        last_feed = last_state = 0.0
+        last_feed = last_state = last_status = 0.0
         while True:
             self.step()
             now = self.clock()
@@ -1877,6 +1943,9 @@ class Forecaster:
                                           "attribution": "Contains data from adsb.lol (ODbL)",
                                           "aircraft": self.public_snapshot(snap)})
                 last_state = now
+            self.note_counts(now)
+            if status_path and now - last_status >= STATUS_EVERY_S:
+                self._write(status_path, self.status_doc(now)); last_status = now
             if feed_path and now - last_feed >= FEED_EVERY_S:
                 self.write_feed(feed_path, now); last_feed = now
             if now - last_info_save >= INFO_SAVE_EVERY_S:
@@ -1903,6 +1972,8 @@ if __name__ == "__main__":
     ap.add_argument("--out", default="positions.json", help="internal state + estimates (used to resume)")
     ap.add_argument("--public", default="public_positions.json", help="LADD-filtered output for public use")
     ap.add_argument("--feed", default="feed.npz", help="traffic feed read by feed_server.py (.npz; a .json name writes the old JSON feed)")
+    ap.add_argument("--status", default="status.json",
+                    help="status for feed_server.py's /status page, written every minute; empty string = none")
     ap.add_argument("--info", default="aircraft_info.json", help="per-aircraft details file (keyed by hex)")
     ap.add_argument("--lead", type=float, default=0.0, help="report positions this many seconds ahead")
     ap.add_argument("--min-interval", type=float, default=MIN_INTERVAL_S,
@@ -1943,4 +2014,4 @@ if __name__ == "__main__":
     fc.use_box, fc.box_every_s = not args.no_box, max(0.0, args.box_every)
     fc.run(
         args.out, args.lead, bootstrap=not args.fresh, info_path=args.info, public_path=args.public,
-        feed_path=args.feed)
+        feed_path=args.feed, status_path=args.status)

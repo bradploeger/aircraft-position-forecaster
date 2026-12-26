@@ -11,8 +11,8 @@ What it does
   the FAA NASR 28-day subscription CSV files (fixes, navaids, airports, airways).
 - Provides route-following predictions for aircraft that are conforming to
   their route, so forecasts turn at waypoints instead of flying straight.
-- Loads the FAA IndustryLADD list so LADD aircraft can be kept out of anything
-  you display or distribute (required by the SCDS service agreement).
+- Drops flights of aircraft on the FAA's LADD list as they arrive, before anything about them is kept
+  (ladd.py). Everything goes through FlightPlanStore.upsert, which asks the LADD gate first.
 
 Credentials: fill in CONFIG below, or set environment variables, or put the
 same keys in swim_config.json next to this file. Values come from your SCDS
@@ -38,6 +38,8 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 import numpy as np
 
+from ladd import LaddGate
+
 # ============================================================================ credentials
 CONFIG = {
     # --- paste these from your SCDS subscription details -------------------
@@ -53,7 +55,7 @@ CONFIG = {
     "compression_level": 9,          # SCDS requires compressed connections
     "trust_store": "",               # folder of trusted CA certs (PEM); "" = build one automatically
     "nasr_dir": "nasr",              # folder with extracted NASR CSV files (FIX_BASE.csv, ...)
-    "ladd_file": "industry_ladd.txt",  # monthly IndustryLADD list (any text/CSV format)
+    "ladd_file": "industry_ladd.txt",  # monthly IndustryLADD list (any text/CSV format), see ladd.py
     "plans_file": "swim_plans.json",   # flight plan cache, reloaded at startup
     "sample_dir": "swim_samples",
     "samples_per_product": 0,        # >0 saves that many raw messages per product
@@ -329,19 +331,27 @@ SAVED_FIELDS = tuple(k for k in FlightPlan.__dataclass_fields__ if not k.startsw
 
 
 class FlightPlanStore:
-    def __init__(self, nav: NavData):
+    def __init__(self, nav: NavData, gate: LaddGate | None = None):
         self.nav = nav
+        self.gate = gate                       # drops LADD aircraft (None only in tests)
+        self.refused = threading.local()       # .any: this thread has had a flight dropped (see SwimClient._on_payload)
         self.lock = threading.Lock()
         self.by_call: dict[str, FlightPlan] = {}
         self.hex_index: dict[str, str] = {}
-        self.ident: dict[str, list] = {}       # gufi -> [hex, type, updated, departure, arrival]
+        self.ident: dict[str, list] = {}       # gufi -> [hex, type, updated, departure, arrival, callsign]
         self.counts = {"sfdps": 0, "tfms": 0, "parsed": 0, "errors": 0}
 
     def upsert(self, callsign, **kw):
         callsign = callsign.strip().upper()
+        reg = kw.pop("reg", None)
         if not callsign:
             return
         with self.lock:
+            if self.gate is not None and self.gate.refuse(callsign, kw.get("hex") or "", kw.get("gufi") or "", reg,
+                                                          active=kw.get("pos_t") is not None):
+                self.refused.any = True
+                self._forget(callsign, kw.get("hex"))      # including what came before we knew
+                return
             fp = self.by_call.get(callsign)
             if fp is None:
                 fp = self.by_call[callsign] = FlightPlan(callsign)
@@ -349,7 +359,7 @@ class FlightPlanStore:
             if gufi:
                 # Callsigns are reused, so the airframe is remembered per flight (gufi). Plans for a later
                 # flight can arrive while this one is airborne: only a position switches flights.
-                idn = self.ident.setdefault(gufi, ["", "", 0.0, "", ""])
+                idn = self.ident.setdefault(gufi, ["", "", 0.0, "", "", callsign])
                 idn[0] = kw.get("hex") or idn[0]; idn[1] = kw.get("actype") or idn[1]; idn[2] = time.time()
                 idn[3] = sys.intern(kw.get("dep") or idn[3]); idn[4] = sys.intern(kw.get("arr") or idn[4])
                 if kw.get("pos_t") is not None and (fp.pos_t is None or kw["pos_t"] >= fp.pos_t):
@@ -375,6 +385,37 @@ class FlightPlanStore:
                 del self.hex_index[old_hex]
             if fp.hex:
                 self.hex_index[fp.hex] = callsign
+
+    def _forget(self, callsign, hx=None):
+        """Remove everything about a call sign, and about whichever flight has the ICAO address."""
+        for cs in {callsign, self.hex_index.get(hx) if hx else None}:
+            fp = self.by_call.pop(cs, None) if cs else None
+            if fp is None:
+                continue
+            if fp.hex and self.hex_index.get(fp.hex) == cs:
+                del self.hex_index[fp.hex]
+            for g in [g for g, v in self.ident.items() if v[5] == cs]:
+                del self.ident[g]
+
+    def forget(self, callsign, hx=None):
+        with self.lock:
+            self._forget(callsign, hx)
+
+    def purge(self):
+        """After the lists change: remove aircraft that are now listed, or everything if FAA data may not be used."""
+        with self.lock:
+            if not self.gate.open:
+                self.by_call.clear(); self.hex_index.clear(); self.ident.clear()
+                return
+            for cs, hx in [(cs, fp.hex) for cs, fp in self.by_call.items() if self.gate.faa_listed(fp.hex, cs)]:
+                self._forget(cs, hx)
+            for g in [g for g, v in self.ident.items() if self.gate.faa_listed(v[0], v[5])]:
+                del self.ident[g]
+
+    def listed_count(self):
+        """Listed aircraft in here: 0 unless something is wrong. For the hourly check in ladd_log.jsonl."""
+        with self.lock:
+            return sum(1 for cs, fp in self.by_call.items() if self.gate.faa_listed(fp.hex, cs))
 
     def get(self, callsign=None, hx=None):
         with self.lock:
@@ -452,7 +493,7 @@ class FlightPlanStore:
         current = doc.get("version", 1) >= PLANS_VERSION
         if current:
             # older files have no airports here
-            self.ident = {g: (v + ["", ""])[:5] for g, v in (doc.get("ident") or {}).items()}
+            self.ident = {g: (v + ["", "", ""])[:6] for g, v in (doc.get("ident") or {}).items()}
         for d in doc.get("plans", []):
             if not current:                # older files hold altitudes that were scaled wrongly
                 d["assigned_alt"] = d["pos_alt"] = d["pos_t"] = None
@@ -463,6 +504,14 @@ class FlightPlanStore:
             if fp.hex:
                 self.hex_index[fp.hex] = fp.callsign
             n += 1
+        # Flights saved before the call sign was: whose they are can't be checked, so only those of a plan are kept.
+        mine = {fp.gufi: fp.callsign for fp in self.by_call.values() if fp.gufi}
+        for g, v in list(self.ident.items()):
+            v[5] = v[5] or mine.get(g, "")
+            if not v[5]:
+                del self.ident[g]
+        if self.gate is not None:
+            self.purge()
         logging.info("loaded %d cached flight plans", n)
         return n
 
@@ -595,6 +644,7 @@ def parse_sfdps(xml_text: str, store: FlightPlanStore):
         ad = f1("aircraftDescription")
         kw["gufi"] = text(f1("gufi"))
         kw["hex"] = adsb_address(every["nameValue"]) or norm_hex(attr(ad, "aircraftAddress", "modeSCode"))
+        kw["reg"] = attr(ad, "registration")
         kw["actype"] = text(find1(ad, "icaoModelIdentifier")) if ad is not None else None
         kw["dep"] = attr(f1("departure"), "departurePoint")
         kw["arr"] = attr(f1("arrival"), "arrivalPoint")
@@ -687,32 +737,6 @@ def parse_tfms(xml_text: str, store: FlightPlanStore):
 
 
 PARSERS = {"sfdps": parse_sfdps, "tfms": parse_tfms}
-
-
-# ============================================================================ LADD
-class LaddList:
-    """FAA IndustryLADD registrations. Any file format: every N-number found is loaded."""
-    NNUM = re.compile(r"\bN[1-9][0-9A-Z]{0,4}\b")
-
-    def __init__(self, path=None):
-        self.regs: set[str] = set()
-        self.loaded_at = None
-        if path:
-            self.load(path)
-
-    def load(self, path):
-        try:
-            with open(path, encoding="utf-8", errors="replace") as f:
-                self.regs = set(self.NNUM.findall(f.read().upper()))
-            self.loaded_at = os.path.getmtime(path)
-            logging.info("LADD list: %d registrations from %s", len(self.regs), path)
-            if time.time() - self.loaded_at > 40 * 86400:
-                logging.warning("LADD list is over 40 days old: download the current IndustryLADD list")
-        except OSError:
-            logging.warning("LADD list %r not found: only adsb.lol's LADD flag will be used", path)
-
-    def blocked(self, reg=None, callsign=None):
-        return bool((reg and reg.upper() in self.regs) or (callsign and callsign.strip().upper() in self.regs))
 
 
 # ============================================================================ route prediction
@@ -946,18 +970,27 @@ class SwimClient:
 
     def _on_payload(self, product, payload: str):
         self.store.counts[product] = self.store.counts.get(product, 0) + 1
+        gate = self.store.gate
+        if gate is not None and not gate.open:             # no LADD list to go by: not even looked at
+            gate.count(unread=1)
+            return
+        self.store.refused.any = False
+        try:
+            n = PARSERS[product](payload, self.store)
+        except ET.ParseError as e:
+            self.store.counts["errors"] += 1
+            logging.debug("%s parse error: %s", product, e)
+            return
+        self.store.counts["parsed"] += n
+        if gate is not None:
+            gate.count(checked=n)
         lim = self.cfg.get("samples_per_product", 0)
-        if lim and self.saved.get(product, 0) < lim:
+        if lim and self.saved.get(product, 0) < lim and not self.store.refused.any:    # never a listed aircraft's message
             os.makedirs(self.cfg["sample_dir"], exist_ok=True)
             k = self.saved.get(product, 0)
             with open(os.path.join(self.cfg["sample_dir"], f"{product}_{k:04d}.xml"), "w") as f:
                 f.write(payload)
             self.saved[product] = k + 1
-        try:
-            self.store.counts["parsed"] += PARSERS[product](payload, self.store)
-        except ET.ParseError as e:
-            self.store.counts["errors"] += 1
-            logging.debug("%s parse error: %s", product, e)
 
     def start(self):
         if not self.configured():
@@ -1035,12 +1068,14 @@ class SwimClient:
 
 # ============================================================================ fusion API used by the forecaster
 class SwimFusion:
-    def __init__(self, cfg=None):
+    def __init__(self, cfg=None, gate=None):
         self.cfg = cfg or load_config()
+        self.gate = gate or LaddGate(self.cfg["ladd_file"])
         self.nav = NavData().load_dir(self.cfg["nasr_dir"])
-        self.store = FlightPlanStore(self.nav)
+        self.store = FlightPlanStore(self.nav, self.gate)
+        self.gate.stores.append(self.store)
         self.store.load(self.cfg["plans_file"])
-        self.ladd = LaddList(self.cfg["ladd_file"])
+        self.save()                            # the saved plans, less any aircraft listed since
         self.client = SwimClient(self.cfg, self.store)
         self._last_save = self._last_tidy = time.time()
 
@@ -1052,6 +1087,8 @@ class SwimFusion:
         self.save()
 
     def save(self):
+        if not self.gate.open:                 # nothing is kept while FAA data is off
+            return
         try:
             self.store.save(self.cfg["plans_file"])
         except OSError as e:
@@ -1114,7 +1151,7 @@ def main():
             print(f"{p[2]:>8} {p[0]:9.4f} {p[1]:10.4f}")
         return
     nav = NavData().load_dir(cfg["nasr_dir"])
-    store = FlightPlanStore(nav)
+    store = FlightPlanStore(nav, LaddGate(cfg["ladd_file"], log_path="", stats_path=""))
     if args.replay:
         for fn in sorted(glob.glob(os.path.join(args.replay, "*.xml"))):
             prod = "tfms" if os.path.basename(fn).startswith("tfms") else "sfdps"
@@ -1123,6 +1160,9 @@ def main():
     else:
         cfg["samples_per_product"] = args.capture or 0
         cl = SwimClient(cfg, store)
+        if not store.gate.open:
+            print("Not connecting:", store.gate.why)
+            return
         if not cl.start():
             return
         try:

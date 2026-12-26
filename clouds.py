@@ -54,9 +54,8 @@ def visibility(v):
         return None
 
 
-def parse(text, now=None):
-    """The reports in a metars.cache.csv file that say something about the sky, newest per station."""
-    now = time.time() if now is None else now
+def _table(text):
+    """(column index by name, rows) for a metars.cache.csv file."""
     lines = text.splitlines()
     head = next((i for i, l in enumerate(lines[:20]) if l.startswith("raw_text,")), None)
     if head is None:
@@ -65,6 +64,33 @@ def parse(text, now=None):
     col = {}
     for i, name in enumerate(next(rows)):
         col.setdefault(name.strip(), i)     # the cloud columns repeat; only the first of each name counts
+    return col, rows
+
+
+def temperatures(text, now=None):
+    """[(lat, lon, deg C), ...] from a metars.cache.csv file: the newest report per station that gives a temperature."""
+    now = time.time() if now is None else now
+    col, rows = _table(text)
+    need = [col[k] for k in ("station_id", "observation_time", "latitude", "longitude", "temp_c")]
+    out = {}
+    for r in rows:
+        try:
+            sid, t, lat, lon, tc = (r[i] for i in need)
+            lat, lon, tc = float(lat), float(lon), float(tc)
+            t = datetime.fromisoformat(t.strip().replace("Z", "+00:00")).timestamp()
+        except (IndexError, ValueError):
+            continue
+        if not (BOX[0] <= lat <= BOX[1] and BOX[2] <= lon <= BOX[3]) or not -600 < now - t < MAX_AGE_S or not -60 < tc < 60:
+            continue
+        if sid not in out or out[sid][0] < t:
+            out[sid] = (t, lat, lon, tc)
+    return [(lat, lon, tc) for _, lat, lon, tc in out.values()]
+
+
+def parse(text, now=None):
+    """The reports in a metars.cache.csv file that say something about the sky, newest per station."""
+    now = time.time() if now is None else now
+    col, rows = _table(text)
     need = [col[k] for k in ("raw_text", "station_id", "observation_time", "latitude", "longitude", "elevation_m", "visibility_statute_mi")]
     out = {}
     for r in rows:
@@ -89,6 +115,7 @@ def parse(text, now=None):
 class Clouds:
     def __init__(self):
         self.reports, self.loaded = [], 0.0
+        self.temps = []                     # [(lat, lon, deg C), ...] for the temperature map (temps.py)
         self._tag = None
 
     def load(self):
@@ -108,9 +135,14 @@ class Clouds:
         if data[:2] == b"\x1f\x8b":
             with gzip.GzipFile(fileobj=io.BytesIO(data)) as z:
                 data = z.read(MAX_BYTES)
-        found = parse(data.decode("utf-8", "replace"))
+        text = data.decode("utf-8", "replace")
+        found = parse(text)
         if not found:
             raise ValueError("no usable reports")
+        try:
+            self.temps = temperatures(text)
+        except (KeyError, ValueError):      # no temperature column: the clouds still work
+            pass
         self.reports, self.loaded, self._tag = found, time.time(), tag
 
     def near(self, lat, lon, nm):

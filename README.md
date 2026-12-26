@@ -73,14 +73,29 @@ adsb.lol's re-api answers a box query, `https://api.adsb.lol/re-api/?box=24,50,-
 west, east), with every aircraft in the lower 48 in the same layout as its v2 API: about 7,500 aircraft,
 3.7 MB, or 570 KB compressed. It counts as one query, like one circle.
 
-The day's quota is spread in proportion to how many aircraft are flying, so busy hours are polled more
-often. With 1,000 a day that's about one query every 56 s through the afternoon Eastern, slowing to one
-every 6 to 7 minutes around 5 am Eastern, when traffic is lowest. The curve starts from the server's
-usual daily traffic shape and then learns from the aircraft count in each answer, an hour of the day at a
-time; it is saved with the forecaster's state. The spacing is worked out again after every query from the
-queries left today, so queries not sent while nobody was looking, or across a restart, speed up the rest
-of the day, and the day never goes over quota. Queries are never closer than 30 s or further apart than
-15 minutes. Only while anyone has requested traffic in the last 15 minutes; no queries otherwise.
+The queries are timed to keep the **sum of position ages** across all aircraft as low as the daily quota
+allows. Data is ranked ADS-B first, then a radar fix from SWIM, then a flight-plan or dead-reckoning
+projection:
+
+- A position's age counts from its last ADS-B fix, or from its last radar fix plus 15 s
+  (`SWIM_PREFER_S`, the same allowance the forecaster uses when choosing between the two). Between fixes,
+  the age keeps growing while the position is projected.
+- Only aircraft in the last answer count, since those are the ones a query can refresh.
+- The forecaster adds up the age-seconds (the age sum, integrated over time) since the last query, and
+  sends the next one when they reach a threshold. With n aircraft ageing, a gap of d seconds collects
+  n d²/2 age-seconds, and for a fixed number of queries the total is least when every gap collects the
+  same amount. So queries come in proportion to the square root of traffic. That's about 8% less total age
+  than spacing them evenly, or in proportion to traffic, which come out the same. Radar coverage slows the
+  age sum, so it also stretches the gaps.
+- The threshold is set after each query from the queries left today and a curve of how fast the age sum
+  grows at each hour of the UTC day. The curve starts from the server's usual daily traffic shape (lowest
+  around 5 am Eastern), learns from what it measures, and is saved with the forecaster's state.
+- Queries not sent while nobody was looking, or across a restart, speed up the rest of the day, and the day
+  never goes over quota.
+
+With 1,000 a day: about every 67 s through the Eastern afternoon, every 90 s at 11 pm, every 171 s at
+5 am. Queries are never closer than 30 s or further apart than 15 minutes, and a failed query is retried
+after a normal gap. Only while anyone has requested traffic in the last 15 minutes; no queries otherwise.
 `--box-every SECONDS` fixes the spacing instead.
 
 The box query isn't part of adsb.lol's documented API, so it could change without notice. If it is

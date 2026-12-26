@@ -49,24 +49,29 @@ class BoxPoll(unittest.TestCase):
 
     def test_flat_traffic_means_one_query_every_86_seconds(self):
         self.fc.traffic.w = [1.0] * 24
-        self.assertAlmostEqual(self.fc.box_interval(self.clock()), 86.4)
-        self.fc.traffic.learn = lambda t, n: None
-        self.run_for(3600, tick=0.2)
+        self.run_for(3600)
         gaps = [b - a for a, b in zip(self.box_calls, self.box_calls[1:])]
-        self.assertTrue(all(86 <= g <= 87 for g in gaps), gaps)
+        self.assertTrue(self.fc.traffic.calibrated)             # learned that 3 aircraft age between answers
+        self.assertAlmostEqual(self.fc.traffic.at(self.clock()), 3, delta=0.2)
+        self.assertTrue(all(84 <= g <= 90 for g in gaps[1:]), gaps)
         self.assertEqual(self.circle_calls, [])
 
-    def test_busy_hours_get_more_queries_and_the_day_stays_within_the_quota(self):
-        self.fc.traffic.learn = lambda t, n: None        # keep the starting curve: these answers are tiny
+    def test_queries_follow_the_square_root_of_traffic_and_the_day_stays_within_the_quota(self):
+        prior = af.TrafficCurve()
+        self.fc.traffic.w = [2 * v for v in af.TRAFFIC_PRIOR]   # already learned: 2 aircraft per unit of the guess
+        self.fc.traffic.calibrated = True
+        def reply():
+            n = max(1, round(2 * prior.at(self.clock())))
+            return answer(self.clock(), [(f"a{k}", 30 + k * 0.5, -100.0) for k in range(n)])
+        self.box_reply = reply
         per_hour = [0] * 24
         self.run_for(86400, tick=2.0)
         for t in self.box_calls:
             per_hour[int(t % 86400 // 3600)] += 1
         self.assertLessEqual(len(self.box_calls), 1000)
-        self.assertGreaterEqual(len(self.box_calls), 990)
-        self.assertGreaterEqual(per_hour[18], 55)          # afternoon Eastern: about 1 a minute
-        self.assertLessEqual(per_hour[10], 12)             # 5 am Eastern: about 1 every 7 minutes
-        self.assertGreater(per_hour[18] / per_hour[10], 4)
+        self.assertGreaterEqual(len(self.box_calls), 985)
+        ratio = per_hour[18] / per_hour[10]                    # 6.0 / 0.9 times the traffic
+        self.assertAlmostEqual(ratio, (6.0 / 0.9) ** 0.5, delta=0.5)
 
     def test_queries_not_sent_speed_up_the_rest_of_the_day(self):
         self.fc.traffic.w = [1.0] * 24
@@ -78,6 +83,25 @@ class BoxPoll(unittest.TestCase):
         self.assertEqual(self.fc.box_interval(noon), 43200)          # none left: wait for the new day
         self.fc.budget.used = 0
         self.assertEqual(self.fc.box_interval(noon + 43199), af.BOX_MIN_S)
+
+    def test_a_radar_fix_counts_as_an_older_adsb_fix(self):
+        self.fc.step()                                          # a1, a2, a3 seen by ADS-B just now
+        self.clock.t += 10
+        self.assertAlmostEqual(self.fc.age_sum_now(self.clock()), 3 * 10.5)
+        self.fc.tracks["a1"].src, self.fc.tracks["a1"].t = "swim", self.clock() - 2   # a1: radar fix 2 s ago
+        self.assertAlmostEqual(self.fc.age_sum_now(self.clock()), 2 * 10.5 + 2 + af.SWIM_PREFER_S)
+
+    def test_the_next_query_waits_for_enough_age(self):
+        self.fc.traffic.w = [3.0] * 24
+        self.fc.traffic.calibrated = True
+        self.fc.step()
+        th = self.fc.age_threshold(self.clock())
+        self.run_for(af.BOX_MIN_S + 1)
+        self.assertEqual(len(self.box_calls), 1)
+        while len(self.box_calls) == 1:
+            self.fc.step(); self.clock.t += 1
+        gap = self.box_calls[1] - self.box_calls[0]
+        self.assertAlmostEqual(gap, (2 * th / 3) ** 0.5, delta=2)       # 3 aircraft: 3 d^2 / 2 = threshold
 
     def test_traffic_curve_learns_and_is_saved(self):
         c = af.TrafficCurve()

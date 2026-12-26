@@ -2,9 +2,12 @@
 """
 ADS-B position forecaster for the lower 48 (adsb.lol v2 API + optional FAA SWIM).
 
-- Polls the whole lower 48 in one adsb.lol request (a box query on its re-api). The day's quota is
-  spread in proportion to how many aircraft are flying (TrafficCurve, learned from the answers): about
-  1 a minute in the afternoon peak, 1 every 7 minutes around 5 am Eastern. adsb.lol doesn't document
+- Polls the whole lower 48 in one adsb.lol request (a box query on its re-api), timed to keep the sum of
+  position ages as low as the daily quota allows. A position's age counts from its last ADS-B fix, or from
+  its last radar fix plus SWIM_PREFER_S, since radar is worth less; between fixes it is a flight-plan or
+  dead-reckoning projection. The next query goes out once the age summed over aircraft and over time since
+  the last one (age-seconds) reaches a threshold, which works out to querying in proportion to the square
+  root of traffic; the threshold is set from TrafficCurve so the day's quota lasts the day. adsb.lol doesn't document
   the box query, so if it stops being accepted the forecaster falls back to the circles below for an
   hour, then tries the box again. --no-box keeps to the circles.
 - Otherwise polls adsb.lol 250 NM circles. The polling interval tunes itself (RateController):
@@ -75,6 +78,7 @@ BOX_MIN_S, BOX_MAX_S = 30.0, 900.0     # box queries never closer together or fu
 TRAFFIC_PRIOR = (5.5, 5.0, 4.5, 4.0, 3.3, 2.5, 1.8, 1.3, 1.0, 0.9, 0.9, 1.1,
                  2.0, 3.0, 4.2, 5.2, 5.8, 6.0, 6.0, 6.0, 6.0, 6.0, 5.9, 5.7)
 TRAFFIC_LEARN = 0.01                   # each box answer moves its hour of the curve this far toward what it saw
+BOX_CHECK_S = 1.0                      # how often the age sum is added up while waiting for the next box query
 AIRCRAFT_DB_URL = "https://github.com/wiedehopf/tar1090-db/raw/refs/heads/csv/aircraft.csv.gz"
 CALL_HEX_MAX_AGE_S = 3 * 3600  # callsigns are reused: forget which aircraft flew one after this long
 MAX_VR_FPM = 10000.0           # faster climbs or descents than this are data errors
@@ -845,9 +849,10 @@ class QueryBudget:
 
 
 class TrafficCurve:
-    """How many aircraft are flying at each time of the UTC day, learned from whole-country answers.
+    """How fast the age sum grows at each time of the UTC day (in aircraft: each one whose position a box
+    query would refresh adds one second of age per second), learned between whole-country answers.
 
-    Starts as TRAFFIC_PRIOR, scaled to the first answer; each answer then nudges its own hour. Read between
+    Starts as TRAFFIC_PRIOR, scaled to the first measurement; each one then nudges its own hour. Read between
     hour centres by straight lines, so query spacing changes smoothly."""
 
     def __init__(self):
@@ -866,6 +871,16 @@ class TrafficCurve:
         while s < end:
             d = min(step, end - s)
             total += self.at(s + d / 2) * d
+            s += d
+        return total
+
+    def sqrt_until_midnight(self, t, step=300.0) -> float:
+        """The square root of traffic, summed over seconds from t to the end of its UTC day."""
+        end = (t // 86400 + 1) * 86400
+        total, s = 0.0, t
+        while s < end:
+            d = min(step, end - s)
+            total += math.sqrt(self.at(s + d / 2)) * d
             s += d
         return total
 
@@ -934,6 +949,11 @@ class Forecaster:
         self.box_next = 0.0                    # when the next box query is due
         self.box_off_until = 0.0               # box query not accepted: circles until then
         self.traffic = TrafficCurve()
+        self.box_last = None                   # when the last box answer came, and the aircraft in it
+        self.box_seen: set = set()
+        self.age_area = 0.0                    # age-seconds summed since the last box answer
+        self.age_t = 0.0                       # ... up to this time
+        self.age_sum = 0.0                     # ... where the age sum then was
         self.box_cand = Candidate("US", (BOX[0] + BOX[1]) / 2, (BOX[2] + BOX[3]) / 2)
         # the query circles (see circles.py); hub terminal areas each sit wholly inside one of them
         self.cands = [Candidate(k, la, lo) for k, (la, lo) in CIRCLES.items()]
@@ -1566,19 +1586,51 @@ class Forecaster:
         de = max(-2.5 * sd, min(2.5 * sd, random.gauss(0, sd)))
         return lat + dn / 60.0, lon + de / (60.0 * max(math.cos(math.radians(lat)), 0.2))
 
+    def position_age(self, tr: Track, now) -> float:
+        """How old an aircraft's position is, counting a radar fix as an ADS-B fix SWIM_PREFER_S older."""
+        return min(now - tr.t + (SWIM_PREFER_S if tr.src == "swim" else 0.0), MAX_STALE_S)
+
+    def age_sum_now(self, now) -> float:
+        """Summed position age of the aircraft a box query would refresh: those in the last answer."""
+        tracks = self.tracks
+        return sum(self.position_age(tr, now) for hx in self.box_seen if (tr := tracks.get(hx)) is not None)
+
+    def age_threshold(self, now) -> float:
+        """Age-seconds to wait for before the next query, so that today's remaining quota lasts the day and
+        the summed age is least. With n aircraft ageing, a gap of d seconds collects n d^2 / 2 age-seconds;
+        the best gaps under a fixed number of queries all collect the same amount, so queries come in
+        proportion to the square root of n."""
+        left = self.budget.left(now) if self.budget.limit > 0 else 86400 / BOX_MIN_S
+        if left <= 0:
+            return math.inf
+        return (self.traffic.sqrt_until_midnight(now) / left) ** 2 / 2
+
     def box_interval(self, now) -> float:
-        """Seconds to the next box query: today's remaining quota for the key in use, spread over the rest of
-        the UTC day in proportion to traffic. Self-correcting: queries not sent while nobody was looking, or
-        before a restart, speed up the rest of the day, and the day never ends over quota."""
+        """Expected seconds between box queries now, for logs: the gap whose age-seconds reach the threshold."""
         if self.box_every_s > 0:
             return self.box_every_s
-        if self.budget.limit <= 0:
-            return BOX_MIN_S
-        left = self.budget.left(now)
-        if left <= 0:
-            return max(BOX_MIN_S, (now // 86400 + 1) * 86400 - now)
-        iv = self.traffic.until_midnight(now) / (left * self.traffic.at(now))
-        return min(BOX_MAX_S, max(BOX_MIN_S, iv))
+        th = self.age_threshold(now)
+        if not math.isfinite(th):
+            return (now // 86400 + 1) * 86400 - now
+        return min(BOX_MAX_S, max(BOX_MIN_S, math.sqrt(2 * th / self.traffic.at(now))))
+
+    def box_due(self, now) -> bool:
+        if self.box_last is None:
+            return True
+        since = now - self.box_last
+        if self.box_every_s > 0:
+            return since >= self.box_every_s
+        if since < BOX_MIN_S:
+            return False
+        if since >= BOX_MAX_S:
+            return True
+        return self.age_area >= self.age_threshold(now)
+
+    def _add_age(self, now):
+        """Adds the age-seconds since the last check (trapezoids between checks)."""
+        a = self.age_sum_now(now)
+        self.age_area += (a + self.age_sum) / 2 * max(0.0, now - self.age_t)
+        self.age_sum, self.age_t = a, now
 
     def box_mode(self, now) -> bool:
         return self.use_box and now >= self.box_off_until
@@ -1586,8 +1638,8 @@ class Forecaster:
     def next_wait(self):
         """Interval to the next query with Gaussian timing noise (never below half of it)."""
         now = self.clock()
-        if self.box_mode(now):                 # wake for the box query on time, and meanwhile keep the feed current
-            return max(0.2, min(FEED_EVERY_S, self.box_next - now))
+        if self.box_mode(now):                 # check the age sum often enough to send the box query on time
+            return BOX_CHECK_S
         if self.time_jitter <= 0:
             return self.rate.interval
         return self.rate.interval * max(0.5, 1.0 + random.gauss(0, self.time_jitter))
@@ -1637,20 +1689,30 @@ class Forecaster:
     def _box_step(self, now):
         """One query for the whole lower 48, when it is due."""
         # Not budget.available(): its burst limit would flatten the busy hours to the day's average.
-        if now < self.box_next or (self.budget.limit > 0 and self.budget.left(now) <= 0):
+        if self.budget.limit > 0 and self.budget.left(now) <= 0:
+            return
+        if self.box_last is not None:
+            self._add_age(now)
+        if now < self.box_next or not self.box_due(now):
             return
         self.refresh_demand(now)
         if self.demand_path and not self.demand:   # nobody is looking
             return
         self.budget.spend(now)
-        self.box_next = now + self.box_interval(now)
+        self.box_next = now + self.box_interval(now)   # a failed query is retried after a normal gap, not at once
         try:
             data = self.fetch_box()
             if not isinstance(data, dict) or not isinstance(data.get("ac"), list):
                 raise ValueError("no aircraft list in the answer")
             n, new = self.ingest(self.box_cand, data, now)
             self._box_circles(data["ac"], now)
-            self.traffic.learn(now, n)
+            if self.box_last is not None and BOX_MIN_S <= now - self.box_last <= BOX_MAX_S:
+                gap = now - self.box_last          # the age sum grew by about n_eff a second over the gap
+                self.traffic.learn(now - gap / 2, 2 * self.age_area / gap ** 2)
+            self.box_seen = {a["hex"] for a in data["ac"] if a.get("hex") and a.get("lat") is not None}
+            self.box_last, self.age_t, self.age_area = now, now, 0.0
+            self.age_sum = self.age_sum_now(now)
+            self.box_next = 0.0
             self.rate.ok(now)
             logging.debug("query US  : %4d ac, %3d new | tracking %5d", n, new, len(self.tracks))
         except urllib.error.HTTPError as e:
@@ -1748,7 +1810,7 @@ class Forecaster:
                 self.swim.housekeeping(now)
             if now - last_log >= 600:
                 last_log = now
-                mode = f"whole country, now every {self.box_interval(now):.0f} s" if self.box_mode(now) else self.rate.status(now)
+                mode = f"whole country, now about every {self.box_interval(now):.0f} s, age sum {self.age_sum:.0f} s" if self.box_mode(now) else self.rate.status(now)
                 logging.info("tracking %d | %s | %s | viewed: %s", len(self.tracks), mode,
                              self.budget.status(now), ", ".join(sorted(self.demand)) or "nothing")
                 logging.info("error model: %s", self.err.summary())
@@ -1779,8 +1841,8 @@ if __name__ == "__main__":
     ap.add_argument("--no-box", action="store_true",
                     help="poll 250 NM circles only, never the whole lower 48 in one request")
     ap.add_argument("--box-every", type=float, default=0.0,
-                    help="fixed seconds between whole-country queries; 0 = spread the daily budget by traffic, "
-                         "busier hours more often (default %(default)s)")
+                    help="fixed seconds between whole-country queries; 0 = time them to keep the sum of position "
+                         "ages lowest within the daily budget (default %(default)s)")
     ap.add_argument("--no-swim", action="store_true", help="don't connect to FAA SWIM even if configured")
     ap.add_argument("--fresh", action="store_true", help="ignore saved positions / aircraft info at startup")
     ap.add_argument("-q", "--quiet", action="store_true")

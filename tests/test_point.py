@@ -6,7 +6,7 @@ from types import SimpleNamespace as NS
 import numpy as np
 import pytest
 
-import aloft, feed_server, goes, maps, point, storms
+import aloft, cloud3d, feed_server, goes, maps, motion, point, storms
 from test_maps import at, decode, obs
 
 LAT, LON, KM_FT = 39.0, -105.0, 3280.84
@@ -154,3 +154,48 @@ def test_endpoint(server):
     code, d = get("/v2/weather/39.0412/-105.0388")                            # works with no traffic feed
     assert code == 200 and (d["lat"], d["lon"]) == (39.0, -105.0) and "39.0412" not in json.dumps(d)
     assert get("/v2/weather/99/-105")[0] == 400 and get("/v2/weather/60/-105")[0] == 404
+
+
+def moving(dy, dx):
+    m = motion.Motion()
+    rows, cols = motion.centres(goes.Grid().ny, goes.Grid().nx)
+    m.dy, m.dx = (np.full((3, len(rows), len(cols)), float(v)) for v in (dy, dx))
+    return m
+
+
+def test_clouds_are_carried_to_now():
+    g = goes.Grid()
+    t = datetime(2026, 12, 27, 18, tzinfo=timezone.utc)
+    cloud = np.zeros((cloud3d.NZ, g.ny, g.nx), np.uint8)
+    j, i = round((g.north - LAT) / g.step), round((LON - g.west) / g.step)
+    cloud[8, j - 1:j + 2, i - 5:i - 2] = 100                                            # a cloud 0.4 degree to the west
+    vol = NS(cloud=cloud, grid=g, time=t, meta={"time": "2026-12-27T18:00:00Z"})
+    now = t.timestamp() + 900
+    assert point.sky(LAT, LON, vol, 0)["cover_pct"] == 0
+    east = moving(0, 16)                                                                # cells an hour: 4 in 15 minutes
+    s = point.sky(LAT, LON, vol, 0, None, east, now)
+    assert s["cover_pct"] == 100 and s["carried_min"] == 15
+    assert point.sky(LAT, LON, vol, 0, None, moving(0, -16), now)["cover_pct"] == 0
+    assert point.sky(LAT, LON, vol, 0, None, motion.Motion(), now)["carried_min"] == 0   # no motion measured yet
+    ahead = point.cover_ahead(LAT, LON, vol, 0, east, t.timestamp())
+    assert round(ahead(0.25)) == 100 and ahead(1) == 0
+    cloud[:, :, i - 6:i - 2] = 255                                                      # no data upstream: what's overhead stands
+    assert point.sky(LAT, LON, vol, 0, None, east, now)["cover_pct"] == 0
+
+
+def test_motion_at_a_point_and_height():
+    g, m = goes.Grid(), moving(2, 4)
+    m.dx[2] = 10
+    assert m.rate_at(g, LAT, LON, 1.0) == (2, 4)
+    assert np.allclose(m.rate_at(g, LAT, LON, 7.0), (2, 7)) and np.allclose(m.rate_at(g, g.north, g.west, 13), (2, 10))
+    assert motion.Motion().rate_at(g, LAT, LON, 1.0) is None
+
+
+def test_density_altitude():
+    pa = point.pressure_altitude(5430, 30.12)
+    assert round(pa) == 5254                                                    # each inch of pressure is worth about 1,000 ft
+    assert abs(point.density_altitude(pa, 15 - pa * 0.0019812) - pa) < 0.1      # a standard day
+    assert point.density_altitude(pa, 35) > 8500
+    assert 100 < point.density_altitude(pa, 35, 15) - point.density_altitude(pa, 35) < 400      # damp air is thinner
+    for ft, inhg, c, want in ((5430, 29.92, 35, 8848), (0, 30.7, -30, -6837)):  # the same as Brad's E6B, bradploeger.com/tools/e6b
+        assert abs(point.density_altitude(point.pressure_altitude(ft, inhg), c) - want) < 1

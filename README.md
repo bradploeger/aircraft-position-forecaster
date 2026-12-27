@@ -30,6 +30,7 @@ through `https://msclo.arkturis.com`. The old address, `https://ads-b.arkturis.c
 | `goes.py` | GOES-East and GOES-West cloud layers: download, decoding, fixed-grid reprojection with parallax removed, and merging, for `cloud3d.py` (`satclouds.py` stays GOES-East only, as served in `/v2/clouds`) |
 | `cloud3d.py` | MSCLO, the 3D clouds, rain and snow at `/v2/clouds/us`: satellite cloud layers, airport cloud bases and MRMS radar in one volume, and the two-hour loop. Run it on its own to build one |
 | `motion.py` | How the weather is moving, from two pictures of the loop (block matching at three heights) |
+| `memory.py` | Keeps `feed_server.py` small enough for a 1 GB server: the products take turns building, and freed memory goes straight back to the system |
 | `objstore.py`, `publish.py` | Object storage (S3 compatible, such as Linode's): publishes the national pictures and the loop for viewers to read from the bucket |
 | `deploy/` | systemd units, the nginx location block, and a WireGuard script for an adsb.lol feeder (below) |
 | `tools/fit_temperature.py` | Chooses the temperature model's weights from a year of airport and climate station readings, and scores it on days and stations it never saw |

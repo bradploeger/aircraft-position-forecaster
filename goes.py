@@ -223,10 +223,9 @@ def sample_index(fixed: Fixed, grid: Grid, height_km):
     if hit is None:
         lat, lon = np.meshgrid(grid.lats(), grid.lons(), indexing="ij")
         x, y, zen = to_scan(lat, lon, fixed.proj, height_km)
-        i = np.rint((x - fixed.x0) / fixed.dx).astype(np.int32)
-        j = np.rint((y - fixed.y0) / fixed.dy).astype(np.int32)
+        i, j = np.rint((x - fixed.x0) / fixed.dx), np.rint((y - fixed.y0) / fixed.dy)
         ok = (i >= 0) & (i < shape[1]) & (j >= 0) & (j < shape[0]) & (zen < MAX_ZENITH)
-        hit = (np.where(ok, j, -1), np.where(ok, i, -1), zen.astype(np.float32))
+        hit = (np.where(ok, j, -1).astype(np.int16), np.where(ok, i, -1).astype(np.int16), zen.astype(np.float32))
         if len(_CACHE) > 64:
             _CACHE.clear()
         _CACHE[key] = hit

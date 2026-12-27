@@ -24,6 +24,7 @@ class Publisher:
         self.store = store
         self._pending = OrderedDict()       # key -> ("put", data, options) or ("delete", None, None)
         self._cv = threading.Condition()
+        self._saved = set()                 # past pictures whose upload has finished
         self.sent = 0
 
     def url(self, key=""):
@@ -60,12 +61,18 @@ class Publisher:
     def frames(self, doc):
         self.put_json("frames.json", doc, LIST_S)
 
+    def saved(self, frame_id):
+        """Whether the newest copy of a past picture has reached object storage since this started."""
+        with self._cv:
+            return f"frames/{frame_id}.bin.gz" in self._saved
+
     # ---- sending
 
     def _queue(self, key, job):
         with self._cv:
             self._pending.pop(key, None)            # an older copy still waiting is replaced, and goes to the back
             self._pending[key] = job
+            self._saved.discard(key)
             self._cv.notify()
 
     def take(self, block=True):
@@ -81,6 +88,9 @@ class Publisher:
         op, data, opts = job
         if op == "put":
             self.store.put(PREFIX + key, data, **opts)
+            with self._cv:
+                if key.startswith("frames/") and key not in self._pending:
+                    self._saved.add(key)
         else:
             self.store.delete(PREFIX + key)
         self.sent += 1

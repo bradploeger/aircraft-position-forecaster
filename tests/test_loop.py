@@ -186,6 +186,54 @@ class Loop(unittest.TestCase):
         np.testing.assert_array_equal(fresh.frames["20261225T1815Z"].fields, c.frames["20261225T1815Z"].fields)
         self.assertIsNotNone(fresh.motion.dx)
 
+    def test_old_pictures_are_read_back_from_object_storage(self):
+        import publish
+        store = FakeStore()
+        pub = publish.Publisher(store)
+        c = cloud3d.Cloud3D(grid=GRID, publisher=pub)
+
+        def upload():
+            while (job := pub.take(block=False)):
+                pub.send(*job)
+
+        c.add(volume(0))
+        old, answer = c.frames["20261225T1800Z"], c.frames["20261225T1800Z"].us
+        self.now += 2 * 3600
+        c.add(volume(150))
+        self.assertIsNotNone(old._us)                           # not uploaded yet, so it's the only copy
+        upload()
+        c.add(volume(155))
+        self.assertIsNone(old._us)
+        self.assertIsNotNone(c.frames["20261225T2030Z"]._us)    # recent ones stay
+        self.assertEqual(c.frame("20261225T1800Z"), answer)
+        self.assertEqual(old.fields.shape, (3, GRID.ny, GRID.nx))
+        upload()
+
+        fresh = cloud3d.Cloud3D(grid=GRID, publisher=publish.Publisher(store))
+        self.assertEqual(fresh.restore(), 3)
+        self.assertIsNone(fresh.frames["20261225T1800Z"]._us)
+        self.assertEqual(fresh.frame("20261225T1800Z"), answer)
+
+        del store.objects["msclo/frames/20261225T1800Z.bin.gz"]
+        self.assertIsNone(fresh.frame("20261225T1800Z"))        # storage didn't answer: no picture, no crash
+
+    def test_a_failed_upload_keeps_the_picture(self):
+        import publish
+
+        class Down(FakeStore):
+            def put(self, *a, **k):
+                raise OSError("down")
+
+        pub = publish.Publisher(Down())
+        c = cloud3d.Cloud3D(grid=GRID, publisher=pub)
+        c.add(volume(0))
+        while (job := pub.take(block=False)):
+            with self.assertRaises(OSError):
+                pub.send(*job)
+        self.now += 2 * 3600
+        c.add(volume(150))
+        self.assertIsNotNone(c.frame("20261225T1800Z"))
+
     def test_only_the_newest_copy_is_sent(self):
         import publish
         pub = publish.Publisher(FakeStore())

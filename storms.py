@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import numpy as np
 from PIL import Image
+from memory import BUILD
 
 BUCKET = "https://noaa-mrms-pds.s3.amazonaws.com"      # NOAA Open Data on AWS
 USER_AGENT = "arkturis-forecaster/1"
@@ -83,6 +84,12 @@ def pooled_volume(us_levels, z0, dz, nz):
     return out
 
 
+def pooled(a):
+    """A level at 0.1 degree: the strongest of each US_CELLS x US_CELLS cells."""
+    h, w = (n // US_CELLS for n in a.shape)
+    return a[:h * US_CELLS, :w * US_CELLS].reshape(h, US_CELLS, w, US_CELLS).max(axis=(1, 3))
+
+
 def pooled_at(stamp, top_km, load=_get):
     """(time, {km: level max-pooled to 0.1 degree}, north, west, step of the pooled grid) for one past scan, downloading
     only the levels up to top_km (and the one above it, for averaging). Used to fill in MSCLO's loop."""
@@ -91,9 +98,11 @@ def pooled_at(stamp, top_km, load=_get):
     with ThreadPoolExecutor(3) as ex:
         jobs = OrderedDict((k, ex.submit(load, f"{BUCKET}/{_prefix(k, stamp)}.grib2.gz")) for k in want)
         for k in want:
-            a, north, west, step = decode(jobs.pop(k).result())
-            h, w = (n // US_CELLS for n in a.shape)
-            levels[k] = a[:h * US_CELLS, :w * US_CELLS].reshape(h, US_CELLS, w, US_CELLS).max(axis=(1, 3))
+            data = jobs.pop(k).result()
+            with BUILD:
+                a, north, west, step = decode(data)
+                levels[k] = pooled(a)
+                del a
     mid = (US_CELLS - 1) / 2 * step
     t = datetime.strptime(stamp, "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc)
     return t, levels, north - mid, west + mid, step * US_CELLS
@@ -128,13 +137,16 @@ def decode(data):
         elif sec == 7:
             png = s[5:]
         p += n
-    raw = np.array(Image.open(io.BytesIO(png)))
+    im = Image.open(io.BytesIO(png))
     nx, ny, north, west, step = grid
-    if raw.shape != (ny, nx) or raw.dtype != np.uint16:
+    if im.size != (nx, ny) or not im.mode.startswith("I;16"):
         raise ValueError("unexpected image")
     ref, two, ten = pack
     lut = np.clip(np.rint((ref + np.arange(65536) * two) * ten), 0, 80).astype(np.uint8)      # -99 no echo, -999 no coverage -> 0
-    return lut[raw], north, west, step
+    out = np.empty((ny, nx), np.uint8)
+    for j in range(0, ny, TILE):                 # in strips: looking up all 24.5 million cells at once takes 250 MB
+        out[j:j + TILE] = lut[np.asarray(im.crop((0, j, nx, min(j + TILE, ny))))]
+    return out, north, west, step
 
 
 def tiles(a):
@@ -157,11 +169,13 @@ class Scan:
         with ThreadPoolExecutor(3) as ex:                    # downloads overlap; decoding stays one level at a time
             jobs = OrderedDict((k, ex.submit(load, f"{BUCKET}/{_prefix(k, stamp)}.grib2.gz")) for k in LEVELS)
             for k in LEVELS:
-                a, self.north, self.west, self.step = decode(jobs.pop(k).result())
-                self.shape = a.shape
-                self.levels.append(tiles(a))
-                h, w = (n // US_CELLS for n in a.shape)
-                self.us_levels[k] = a[:h * US_CELLS, :w * US_CELLS].reshape(h, US_CELLS, w, US_CELLS).max(axis=(1, 3))
+                data = jobs.pop(k).result()
+                with BUILD:
+                    a, self.north, self.west, self.step = decode(data)
+                    self.shape = a.shape
+                    self.levels.append(tiles(a))
+                    self.us_levels[k] = pooled(a)
+                    del a
                 if k == int(k):
                     us[k] = self.us_levels[k]
         mid = (US_CELLS - 1) / 2 * self.step

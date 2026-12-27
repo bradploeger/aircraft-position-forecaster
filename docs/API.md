@@ -323,6 +323,7 @@ This made-up example leaves out most of the levels:
   "forecast": { "run": "2026-12-27T12Z", "every_h": 3, "attribution": "NOAA/NCEP GFS (NOAA Open Data Dissemination on AWS)",
                 "hours": [ { "t": 1798405200, "temp_f": 45, "wind": { "kt": 8, "dir": 170 }, "gust_kt": 15, "cover_pct": 100,
                              "precip": "light rain", "precip_in": 0.05 } ] },
+  "rainfall": { "rain_24h_in": 0.42, "radar_24h_in": 0.37, "mostly_snow": false, "from": 1798308000, "time": 1798394400 },
   "missing": [], "loading": [], "attribution": "NOAA/NWS (METARs, MRMS radar, GOES-East/West, GFS)."
 }
 ```
@@ -343,6 +344,7 @@ This made-up example leaves out most of the levels:
 | `aloft.levels` | Wind and temperature at seven pressure levels, without the ones under the ground. `time` is the hour the model gives them for |
 | `forecast.hours` | **A forecast**, unlike everything above, which is about now: every 3 hours for 48 hours, from NOAA's GFS model run `run`. In the first 3 hours, `cover_pct` leans on the clouds there are now, carried along their measured motion. `t` is in seconds since 1970. `precip` and `precip_in` (inches of water) cover the 3 hours up to `t`. The model's cells are about 25 km across, so it says when showers are likely around, not when one hits |
 | `category` | The same values again, grouped by kind and given in every unit. See [Every unit](#every-unit) |
+| `rainfall` | Rain and melted snow over the 24 hours from `from` to `time` (seconds since 1970), in inches of water: `rain_24h_in` from radar corrected with gauges, `radar_24h_in` from radar alone. About an hour and a half behind. `mostly_snow` means more than half of it fell as snow. The same numbers as the `rain-24h` maps |
 | `missing`, `loading` | The parts left out because there's no data, and the parts still on their way (`surface` can have visibility before the rest): ask again in a few seconds |
 
 Heights ending in `_msl` are feet above sea level; `_agl` is feet above the ground at the point. A field is left out when it isn't known.
@@ -379,6 +381,7 @@ Outside the lower 48 it's a `404`; before any product has arrived, a `503`.
 | `visibility` | `surface` | `mi`, `km`, `nmi`. `or_more` is true at 10 miles, which means 10 or more |
 | `cloud` | `surface`, `alt`, `forecast` | `pct` of the sky. Each layer in `alt` has its `cover` and its base and top (`base_agl`, `top_msl` and so on) in `ft` and `m` |
 | `precip` | `surface`, `alt`, `forecast` | `kind` and `dbz` now, `dbz` at each height, and `kind`, `in` and `mm` in the 3 hours up to `t` |
+| `rainfall` | `surface` | `in` and `mm` over the last `hours` (24), and `mostly_snow` |
 | `height` | `ground_msl`, `ceiling_agl`, `pressure_altitude`, `density_altitude`, `density_altitude_dry` | `ft`, `m`. No `ceiling_agl` means no ceiling, or that it isn't known |
 
 `tools/score_point.py` checks the report against measurements that didn't go into it.

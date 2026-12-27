@@ -120,10 +120,17 @@ def test_report_says_what_is_missing_and_that_it_may_be_wrong():
     c = Reports([station("KAAA", LAT, LON, 0.5, now)])
     st = NS(current=lambda: None, error=False)
     d = point.report(LAT, LON, c, storms=st, cloud3d=NS(current=lambda: None, error=True), now=now)
-    assert d["missing"] == ["sky", "radar", "aloft", "forecast"] and d["loading"] == ["radar"]
+    assert d["missing"] == ["sky", "radar", "aloft", "forecast", "rainfall"] and d["loading"] == ["radar"]
     assert "extrapolated" in d["notice"] and "May be incorrect" in d["notice"]
     assert d["summary"] == "Visibility 0.5 miles."
     assert point.report(60.0, LON, c) is None
+
+
+def test_rainfall_is_in_the_report():
+    now = time.time()
+    got = {"rain_24h_in": 0.42, "radar_24h_in": 0.37, "mostly_snow": False, "from": int(now) - 90000, "time": int(now) - 3600}
+    d = point.report(LAT, LON, Reports([station("KAAA", LAT, LON, 5, now)]), rainfall=NS(at=lambda lat, lon: got), now=now)
+    assert d["rainfall"] == got and "rainfall" not in d["missing"] and d["category"]["rainfall"]["surface"]["mm"] == 10.7
 
 
 @pytest.fixture

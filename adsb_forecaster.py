@@ -40,7 +40,8 @@ ADS-B position forecaster for the lower 48 (adsb.lol v2 API + optional FAA SWIM)
 - What gets published (feed.npz, public_positions.json) follows one rule: an aircraft gets a
   forecast position and path only when it has FAA data (a SWIM flight-plan route it is
   following). Every other aircraft is reported where it was last actually seen, with the age of
-  that report, for up to OBSERVED_MAX_S, and then not at all. Dead reckoning is still used
+  that report, for up to observed_max_s() (105% of the time between box queries, so an aircraft is shown until
+  the next query should have refreshed it; OBSERVED_MAX_S when not polling the box), and then not at all. Dead reckoning is still used
   internally to choose queries and to learn error rates, but it is never published.
 
 Files
@@ -153,7 +154,10 @@ RADIUS_NM = 250
 MAX_STALE_S = 15 * 60
 PATH_MAX_S = FEED_LEADS[-1]    # forecast paths for display run this far ahead, whatever the age of the last fix
 MAX_POS_AGE_S = 60
-OBSERVED_MAX_S = 120.0         # aircraft without FAA route data: published at their last real position for this long
+OBSERVED_MAX_S = 120.0         # aircraft without FAA route data: published at their last real position for this long,
+                               # when not polling the box (with it, see observed_max_s)
+OBSERVED_QUERY_SHARE = 1.05    # with the box: shown for this share of the time between queries, so not dropped before
+                               # the next query has had its chance to refresh them
 SWIM_PREFER_S = 15.0           # radar fix counted as an ADS-B fix this much older, until RadarModel has learned better
 HIST_EVERY_S = 60.0            # keep one past state per minute for forecast scoring           # use a SWIM radar position over ADS-B only if this much newer
 EARTH_NM = 3440.065
@@ -1766,12 +1770,12 @@ class Forecaster:
             return True
         return bool(self.gate and self.gate.listed(rec.get("hex"), rec.get("reg"), rec.get("flight")))
 
-    def public_snapshot(self, snap):
+    def public_snapshot(self, snap, observed_max=OBSERVED_MAX_S):
         pub = []
         for r in snap:
             if self.blocked(r):
                 continue
-            if not r.get("forecast") and r.get("age_s", 0) > OBSERVED_MAX_S:
+            if not r.get("forecast") and r.get("age_s", 0) > observed_max:
                 continue                                   # no FAA data and no recent report: not shown
             q = {k: v for k, v in r.items() if k not in ("fix", "source", "known")}
             q["flags"] = [f for f in (q.get("flags") or []) if f != "ladd"] or None
@@ -1780,26 +1784,28 @@ class Forecaster:
 
     def public_doc(self, now, lead_s, snap):
         """public_positions.json: put together from the two sides like feed_data."""
-        pub = self.public_snapshot(snap)
+        omax = self.observed_max_s(now)
+        pub = self.public_snapshot(snap, omax)
         if self.show_listed:
-            pub += self.adsb_only.public_snapshot(self.adsb_only.snapshot(now, lead_s))
+            pub += self.adsb_only.public_snapshot(self.adsb_only.snapshot(now, lead_s), omax)
         return {"generated": now, "lead_s": lead_s, "attribution": "Contains data from adsb.lol (ODbL)", "aircraft": pub}
 
     def feed_data(self, now):
         """The public traffic feed. The two sides meet here and nowhere else: this side, which has FAA data and no
         listed aircraft, then, only if show_listed is on, the listed ones from adsb_only."""
-        meta, P, S = self._feed_arrays(now)
+        omax = self.observed_max_s(now)
+        meta, P, S = self._feed_arrays(now, omax)
         if self.show_listed:
-            m2, P2, S2 = self.adsb_only._feed_arrays(now)
+            m2, P2, S2 = self.adsb_only._feed_arrays(now, omax)
             meta, P, S = meta + m2, np.concatenate([P, P2]), np.concatenate([S, S2])
         head = {"generated": now, "leads": list(FEED_LEADS), "max_stale": MAX_STALE_S, "path_max": PATH_MAX_S,
-                "observed_max": OBSERVED_MAX_S,
+                "observed_max": round(omax, 1),
                 "attribution": "Contains data from adsb.lol (ODbL). Forecast positions only where FAA route data exists; "
                                "otherwise last reported positions. Not for navigation.",
                 "aircraft": meta}
         return head, P, S
 
-    def _feed_arrays(self, now):
+    def _feed_arrays(self, now, observed_max=OBSERVED_MAX_S):
         """This side's part of the feed: LADD aircraft removed, each aircraft with a forecast path sampled at
         FEED_LEADS so feed_server.py can answer for any time in the next 15 min and draw paths up to
         30 min ahead. Returns (per-aircraft details, P[n, leads, 3] = lat/lon/alt, S[n, leads] = sigma NM)."""
@@ -1809,7 +1815,7 @@ class Forecaster:
         for tr in self.tracks.values():
             if now - tr.t > MAX_STALE_S or now > tr.end + LANDED_GRACE_S:
                 continue
-            if not self.has_faa_path(tr) and now - tr.t > OBSERVED_MAX_S:
+            if not self.has_faa_path(tr) and now - tr.t > observed_max:
                 continue                                   # no FAA data and no recent report: not shown
             # A track is replaced by a new object on every fix, so what's derived from it (identity, LADD
             # check, the details sent) is worked out once per fix, not once per feed.
@@ -2022,6 +2028,16 @@ class Forecaster:
         if not math.isfinite(th):
             return (now // 86400 + 1) * 86400 - now
         return max(BOX_MIN_S, min(self._box_max(now), math.sqrt(2 * th / self.traffic.at(now))))
+
+    def observed_max_s(self, now) -> float:
+        """How long an aircraft without FAA route data is published after its last report. Polling the box, every
+        aircraft is refreshed by each query, so it's OBSERVED_QUERY_SHARE of the time between queries: the expected
+        gap, or the time since the last answer if the next query is late (so a slow or failed query doesn't blank
+        them). An aircraft missing from the latest answer is dropped soon after. Never past MAX_STALE_S."""
+        if not self.box_mode(now) or self.box_last is None:
+            return OBSERVED_MAX_S
+        gap = max(self.box_interval(now), now - self.box_last)
+        return min(MAX_STALE_S, OBSERVED_QUERY_SHARE * gap)
 
     def _box_max(self, now) -> float:
         """BOX_MAX_S, unless today's queries can't cover the rest of the day at that spacing."""
@@ -2345,7 +2361,7 @@ class AdsbOnly(Forecaster):
     the only FAA information that decides anything here is the LADD list itself.
 
     Without a route these aircraft can't be given a published forecast, like any aircraft without FAA data: they
-    would be shown where they were last seen, for up to OBSERVED_MAX_S."""
+    would be shown where they were last seen, for up to the Forecaster's observed_max_s()."""
 
     def __init__(self, clock=time.time):
         super().__init__(fetch=self._no_fetch, fetch_box=self._no_fetch, clock=clock, runways=Runways(None))

@@ -121,6 +121,21 @@ class BoxPoll(unittest.TestCase):
         self.fc.box_every_s = 60
         self.assertEqual(self.fc.box_interval(self.clock()), 60.0)
 
+    def test_observed_aircraft_kept_until_the_next_query_should_have_refreshed_them(self):
+        self.fc.box_every_s = 300
+        self.fc.blocked = lambda rec: False                     # the test aircraft have no callsign to clear the LADD check
+        self.fc.step()                                          # a1, a2, a3 seen just now, without FAA data
+        t0 = self.clock()
+        self.assertAlmostEqual(self.fc.observed_max_s(t0), 315.0)  # 105% of the 5-minute gap, not 2 minutes
+        self.clock.t = t0 + 200
+        head, _, _ = self.fc.feed_data(self.clock())
+        self.assertEqual(head["observed_max"], 315.0)
+        self.assertEqual({a["hex"] for a in head["aircraft"]}, {"a1", "a2", "a3"})
+        self.clock.t = t0 + 400                                 # the next query is late: kept a little past it
+        self.assertAlmostEqual(self.fc.observed_max_s(self.clock()), 420.0)
+        self.fc.use_box = False                                 # circles: the fixed 2 minutes
+        self.assertEqual(self.fc.observed_max_s(self.clock()), af.OBSERVED_MAX_S)
+
     def test_tracks_and_circles_learn_from_it(self):
         self.fc.step()
         self.assertEqual(set(self.fc.tracks), {"a1", "a2", "a3"})

@@ -10,7 +10,8 @@ Forecasts come only from FAA data. An aircraft following its FAA (SWIM) flight-p
 gets "type": "forecast": its position for the moment of the request (or ?lead= seconds
 later, up to 15 min) along that route, and with ?path=1 its forecast path. Every other
 aircraft gets "type": "observed": its last real position, with "seen_pos" giving how old
-that is (at most 2 min), no path and no forecast block. Nothing is dead-reckoned.
+that is (at most "observed_max_s", in the answer: 105% of the time between the forecaster's box queries), no path and
+no forecast block. Nothing is dead-reckoned.
 "dep" and "arr" are the departure and arrival airports from the FAA flight plan, as filed
 (KLGA, LGA, 1N7); each is left out when unknown.
 
@@ -268,8 +269,9 @@ def build(feed: Feed, sel, lead, want_path, center=None):
             ac.append({k2: v for k2, v in rec.items() if v is not None})
         age = t0 - feed.gen
         attribution = feed.attribution
+        observed_max = feed.observed_max
     now_ms = int(t0 * 1000)
-    doc = {"ac": ac, "msg": "No error", "now": now_ms, "total": len(ac), "ctime": now_ms,
+    doc = {"ac": ac, "msg": "No error", "now": now_ms, "total": len(ac), "ctime": now_ms, "observed_max_s": round(observed_max, 1),
            "ptime": int((time.time() - t0) * 1000), "feed_age_s": round(age, 1),
            "attribution": attribution}
     if age > STALE_WARN_S:

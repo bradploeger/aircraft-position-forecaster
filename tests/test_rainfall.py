@@ -131,7 +131,7 @@ def test_far_from_gauges_the_radar_stands():
 def test_good_gauges_drops_stuck_frozen_and_wild_ones():
     lat, lon, rain, radar = network()
     gauge, snow = rain.copy(), np.zeros(len(rain))
-    gauge[0], gauge[1], gauge[2] = 0, 400, rain[2] * 0.3
+    gauge[0], gauge[1], gauge[2] = 0, 400, rain[2] * 0.15
     snow[3:6] = 1
     gauge[3], gauge[4] = 0, rain[4] * 0.6                       # frozen shut; and one that lost some of the snow
     ok = rainfall.good_gauges(lat, lon, gauge, radar, snow)
@@ -198,6 +198,41 @@ def test_builds_from_downloads_then_only_fetches_the_new_hour(monkeypatch):
     assert r.build(HOUR + rainfall.READY_S + 3700) and r.when == HOUR + 3600 and len(asked) == 1
     gone.add("20261228")                                        # nothing new for hours: taken down, not passed off as current
     assert not r.build(HOUR + 9 * 3600) and not r.gz and r.at(35.0, -87.0) is None
+
+
+def test_only_the_heavy_work_holds_the_build_lock(monkeypatch):
+    monkeypatch.setattr(rainfall, "MIN_GAUGES", 1)
+    held, empty = {}, np.zeros((GRID.ny, GRID.nx), np.float32)
+
+    def note(name, answer):
+        return lambda *a: (held.setdefault(name, rainfall.BUILD._is_owned()), answer)[1]
+    monkeypatch.setattr(rainfall, "radar_hour", note("radar_hour", b"r"))
+    monkeypatch.setattr(rainfall, "gauge_hour", lambda *a: {})
+    monkeypatch.setattr(rainfall, "day_totals", lambda hours: (np.zeros(5),) * 3)
+    monkeypatch.setattr(rainfall, "add_up", note("add_up", (empty, empty)))
+    monkeypatch.setattr(rainfall, "correct", note("correct", (empty, 5, 0)))
+    assert rainfall.Rainfall(get=note("download", b"")).build(HOUR + rainfall.READY_S)
+    assert held == {"download": False, "radar_hour": True, "add_up": True, "correct": True}
+
+
+def test_usgs_past_records_become_a_days_rain():
+    import csv, io, json, re
+    from tools import score_rain
+
+    def get(url):
+        if "latest" in url:
+            return json.dumps({"features": [{"properties": {"monitoring_location_id": s}, "geometry": {"coordinates": [-87.0, 35.0]}} for s in ("A", "B")]}).encode()
+        start, end = (rainfall.datetime.fromisoformat(t).timestamp() for t in re.search(r"datetime=([^/]+)/([^&]+)", url).groups())
+        out = io.StringIO()
+        w = csv.writer(out)
+        w.writerow(["time_series_id", "monitoring_location_id", "time", "value"])
+        for t in range(HOUR - 86400 + 900, HOUR + 1, 900):
+            for station in ("A", "B"):
+                if start <= t <= end and (station == "A" or t % 7200):              # B misses some of its readings
+                    w.writerow([station + "1", station, rainfall.datetime.fromtimestamp(t, rainfall.timezone.utc).isoformat(), "0.01"])
+        return out.getvalue().encode()
+    lat, lon, mm = score_rain.usgs_day(get, HOUR)
+    assert list(lat) == [35.0] and list(lon) == [-87.0] and mm == pytest.approx([96 * 0.254])
 
 
 def test_the_server_serves_both_maps():

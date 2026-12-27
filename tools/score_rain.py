@@ -3,6 +3,7 @@
 How good are the 24-hour rainfall maps (rainfall.py)? Scores them on past days against gauges that didn't go into them.
 
   python3 tools/score_rain.py 2026-12-15 2026-12-25 [--hour 12] [--cache DIR]
+  python3 tools/score_rain.py 2026-06-03 2026-08-26 --every 7 --usgs [--cache DIR]
 
 Each day's maps are rebuilt from the archives with the server's own code, and compared at two networks it leaves out:
 
@@ -13,10 +14,14 @@ beside the radar alone and NOAA's own gauge-corrected totals (MRMS MultiSensor, 
 gauges an hour later). NOAA may use USCRN as an input, so there its scores can flatter it. Places that were dry by both
 gauge and radar are left out, or being right about dry weather would swamp everything.
 
-The settings in rainfall.py were chosen on 4-14 December 2026. Don't choose them on the days you report.
+MADIS carried only about 500 usable gauges before December 2026. --usgs adds USGS's own records to them, for about 1,750 in all,
+so earlier days can be scored too. That's about a quarter of what the server gets now.
+
+The settings in rainfall.py were chosen on 4-14 December 2026 and the Wednesdays from 3 June to 26 August 2026. Don't choose
+them on the days you report.
 """
 from __future__ import annotations
-import argparse, gzip, io, os, re, sys, urllib.error
+import argparse, csv, gzip, hashlib, io, json, os, re, sys, urllib.error
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -27,13 +32,15 @@ import rainfall
 from rainfall import GRID, MM_PER_IN
 
 ARCHIVE = "https://madis-data.ncep.noaa.gov/madisPublic1/data/archive"
+USGS = "https://api.waterdata.usgs.gov/ogcapi/v0/collections"
 USCRN = "https://www.ncei.noaa.gov/pub/data/uscrn/products/hourly02"
 WET_MM = 0.25
 
 
 def getter(cache):
     def get(url):
-        path = cache and os.path.join(cache, url.rsplit("/", 1)[1])
+        name = url.rsplit("/", 1)[1]
+        path = cache and os.path.join(cache, "usgs-" + hashlib.sha256(url.encode()).hexdigest()[:20] if "?" in url else name)
         if path and os.path.exists(path):
             with open(path, "rb") as f:
                 return f.read()
@@ -58,6 +65,46 @@ def maybe(f, *a):
         if e.code == 404:
             return None
         raise
+
+
+def usgs_places(get):
+    """{USGS station: (lat, lon)} for the rain gauges."""
+    doc = json.loads(get(f"{USGS}/latest-continuous/items?f=json&parameter_code=00045&limit=10000"))
+    return {f["properties"]["monitoring_location_id"]: f["geometry"]["coordinates"][1::-1] for f in doc["features"] if f["geometry"]}
+
+
+def usgs_rows(get, start, end):
+    """(series, station, time, inches) for every USGS rain gauge's reading after start and up to end."""
+    stamp = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    text = get(f"{USGS}/continuous/items?f=csv&parameter_code=00045&datetime={stamp(start + 1)}/{stamp(end)}"
+               "&properties=time_series_id,monitoring_location_id,time,value&skipGeometry=true&limit=50000").decode()
+    rows = [(w["time_series_id"], w["monitoring_location_id"], w["time"], w["value"]) for w in csv.DictReader(io.StringIO(text))]
+    if len(rows) >= 50000:                      # the most one answer can hold: ask for half at a time
+        half = (start + end) // 2
+        return usgs_rows(get, start, half) + usgs_rows(get, half, end)
+    return rows
+
+
+def usgs_day(get, end):
+    """(lat, lon, mm) of the USGS gauges with a nearly complete 24 hours. Each reading is the rain since the one before."""
+    got = {}
+    for k in range(8):
+        for series, station, t, v in usgs_rows(get, end - (k + 1) * 10800, end - k * 10800):
+            try:
+                got.setdefault((station, series), {})[datetime.fromisoformat(t).timestamp()] = float(v)
+            except ValueError:
+                pass
+    best, places = {}, usgs_places(get)
+    for (station, _), v in got.items():
+        t = np.array(sorted(v))
+        if len(t) < 20 or station not in places:
+            continue
+        step = np.median(np.diff(t))
+        if len(t) >= 0.95 * 86400 / step and min(v.values()) >= 0 and len(t) > best.get(station, (0,))[0]:
+            best[station] = len(t), sum(v.values()) * MM_PER_IN
+    out = np.array([(*places[s], mm) for s, (_, mm) in best.items() if mm < 600]).reshape(-1, 3)
+    k = (out[:, 0] > GRID.south) & (out[:, 0] < GRID.north) & (out[:, 1] > GRID.west) & (out[:, 1] < GRID.east)
+    return out[k].T
 
 
 def volunteers(get, end):
@@ -97,7 +144,7 @@ def reference_day(hours, end):
     return np.array([(lat, lon, s) for (lat, lon), (n, s) in sums.items() if n == 24]).reshape(-1, 3)
 
 
-def one_day(end, cache, ref):
+def one_day(end, cache, ref, usgs=False):
     """[(network, part, {method: mm}, measured mm)], or None without the data."""
     get = getter(cache)
     span = [end - k * 3600 for k in range(24, -1, -1)]
@@ -108,6 +155,8 @@ def one_day(end, cache, ref):
             hours.append(rainfall.radar_hour(rain, maybe(get, rainfall.mosaic_url("PrecipFlag", h))))
     gauges = [None if (d := maybe(get, gauges_url(h))) is None else rainfall.gauge_hour(d, h) for h in span]
     lat, lon, mm = rainfall.day_totals(gauges)
+    if usgs:
+        lat, lon, mm = (np.concatenate(p) for p in zip((lat, lon, mm), usgs_day(get, end)))
     if len(hours) < rainfall.MIN_HOURS or len(mm) < rainfall.MIN_GAUGES:
         return None
     total, snow = rainfall.add_up(hours)
@@ -133,14 +182,16 @@ def main():
     ap.add_argument("first"), ap.add_argument("last")
     ap.add_argument("--hour", type=int, default=12, help="UTC hour the 24 hours end (12-14 is when volunteers read their gauges)")
     ap.add_argument("--cache", help="folder to keep downloads in (about 110 MB a day)")
+    ap.add_argument("--every", type=int, default=1, help="score every so many days")
+    ap.add_argument("--usgs", action="store_true", help="add USGS's own records to the gauges, for days before December 2026")
     ap.add_argument("--jobs", type=int, default=4, help="days scored at once, about 300 MB of memory each")
     args = ap.parse_args()
     first, last = (datetime.fromisoformat(d).replace(tzinfo=timezone.utc) + timedelta(hours=args.hour) for d in (args.first, args.last))
     ref = reference(getter(args.cache), first - timedelta(days=1), last)
-    ends = [int(first.timestamp()) + 86400 * k for k in range((last - first).days + 1)]
+    ends = [int(first.timestamp()) + 86400 * k for k in range(0, (last - first).days + 1, args.every)]
     sums, days = {}, 0
     with ProcessPoolExecutor(args.jobs) as ex:
-        for end, day in zip(ends, ex.map(one_day, ends, [args.cache] * len(ends), [ref] * len(ends))):
+        for end, day in zip(ends, ex.map(one_day, ends, [args.cache] * len(ends), [ref] * len(ends), [args.usgs] * len(ends))):
             print(f"{datetime.fromtimestamp(end, timezone.utc):%Y-%m-%d %H}Z: " + ("not enough data" if day is None else f"{day[1]} gauges, {day[2]} left out"), flush=True)
             for net, part, got, true in day[0] if day else []:
                 for name, v in got.items():

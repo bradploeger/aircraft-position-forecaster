@@ -1,7 +1,7 @@
 """Keeps feed_server.py's memory small enough for a 1 GB server that also runs the forecaster.
 
-- BUILD: the products (radar, clouds, maps, winds, forecast) each need a lot of memory for a few seconds while they're
-  made. They take turns with this lock, so those peaks don't add up. Downloads don't hold it. Never take it while
+- BUILD: the products (radar, clouds, maps, winds, forecast, rainfall) each need a lot of memory for a few seconds while
+  they're made. They take turns with this lock, so those peaks don't add up. Downloads don't hold it. Never take it while
   holding a product's own lock.
 - tune(): makes the C library hand freed memory straight back to the system. By default it keeps blocks of up to 32 MB
   for later, separately for every few threads, and this server has many threads.

@@ -524,6 +524,8 @@ def render(doc):
         if it := f.get("adsbitalia"):
             tiles.append(_tile("ADSBItalia queries, 24 h", f"{it['day']:,}", (f"{it['failed']} failed" if it["failed"] else "none failed")
                                + ("" if it["working"] else ", not answering now")))
+            if it.get("added") is not None:
+                tiles.append(_tile("Added by ADSBItalia", f"{it['added']:,}", "aircraft not in adsb.lol's last answer"))
         lim = f"{q['today']:,} of {q['limit']:,}" if q["limit"] else f"{q['today']:,}"
         tiles.append(_tile("Used today (UTC)", lim, "daily quota resets 00:00 UTC"))
         if q["mode"] == "box":

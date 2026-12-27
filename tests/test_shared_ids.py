@@ -68,7 +68,9 @@ class Shared(unittest.TestCase):
     def test_adsb_takes_its_own_address_back(self):
         self.radar("WJA2963", HOUSTON)
         self.assertEqual(set(self.fc.tracks), {HX})
-        self.adsb("WJA2903", NJ)
+        self.adsb("WJA2903", NJ)                                             # one report could be a bad position
+        self.assertEqual(self.where(), {HX: ("WJA2963", 30)})
+        self.adsb("WJA2903", (NJ[0], NJ[1] + 0.04))
         self.assertEqual(self.where(), {HX: ("WJA2903", 40), "~WJA2963": ("WJA2963", 30)})
 
     def test_one_callsign_used_in_two_places(self):

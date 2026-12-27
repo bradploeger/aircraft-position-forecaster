@@ -263,6 +263,39 @@ class InTheForecaster(Base):
         self.f.gate.refresh(self.t); self.fc._strip_listed()
         self.assertEqual([(t.route, t.dep) for t in self.fc.tracks.values()], [(None, "")])
 
+    def test_linked_while_the_loop_is_busy(self):
+        """FAA messages arrive on their own threads: one can name an aircraft between the sweep and the feed."""
+        self.radar(sfdps("EJA1"))
+        self.assertEqual([a["flight"] for a in self.fc.feed(self.t)["aircraft"]], ["EJA1"])       # nothing says it's listed
+        self.f.client._on_payload("sfdps", message(sfdps("EJA1", HX[LISTED], "g1")))
+        self.assertEqual(self.fc.feed(self.t)["aircraft"], [])
+        self.assertEqual((self.fc.listed_with_faa_data(), self.f.gate.late), (0, 1))
+
+    def test_another_address_with_a_listed_call_sign_gets_no_faa_data(self):
+        self.f.client._on_payload("sfdps", message(sfdps("EJA1", HX[LISTED], "g1"), sfdps("EJA2", HX[OTHER], "g2")))
+        self.adsb(HX[OTHER], "EJA1", r=OTHER)
+        self.assertEqual([(a["flight"], a["fc"], a["dep"]) for a in self.fc.feed(self.t)["aircraft"]], [("EJA1", False, None)])
+        self.assertEqual((self.fc.listed_with_faa_data(), self.f.gate.late), (0, 0))
+        for _ in range(4):
+            self.adsb(HX[OTHER], "EJA1", r=OTHER)
+            self.fc.layers.update(self.t)
+        self.assertEqual(self.fc.layers.links.by_hex, {})
+        for _ in range(4):                                 # with a call sign of its own, it does
+            self.adsb(HX[OTHER], "EJA2", r=OTHER)
+            self.fc.layers.update(self.t)
+        self.assertEqual(set(self.fc.layers.links.by_hex), {HX[OTHER]})
+        self.f.gate.saw_adsb({"hex": HX[LISTED], "flight": "EJA2"}, self.t)
+        self.fc.layers.update(self.t)
+        self.assertEqual(self.fc.layers.links.by_hex, {})
+
+    def test_a_call_sign_that_expired_is_new_again(self):
+        self.f.gate.saw_adsb({"hex": HX[LISTED], "flight": "EJA1"}, self.t)
+        self.t += ladd.CALL_KEEP_S + 5
+        self.f.client._on_payload("sfdps", message(sfdps("EJA1")))
+        self.assertEqual(set(self.f.store.by_call), {"EJA1"})
+        self.f.gate.saw_adsb({"hex": HX[LISTED], "flight": "EJA1"}, self.t)
+        self.assertEqual(self.f.store.by_call, {})
+
     # -- the two sides
     def fly(self, faa, show=True):
         """Ten minutes of a listed and an ordinary aircraft on ADS-B, with FAA data or without; returns both feeds."""

@@ -301,6 +301,11 @@ class Links:
                         best.append(r.flight)
         return best[0] if len(best) == 1 else None
 
+    def _withheld(self, tr):
+        """It uses the call sign of an aircraft on the LADD list, so it may be that aircraft under another address: no FAA
+        data for it."""
+        return self.fc.gate is not None and self.fc.gate.faa_listed(tr.hex, tr.flight)
+
     def _candidate(self, tr, grid):
         fp = self.fc.swim.plan_for(tr.hex, tr.flight)
         if fp is not None and not (fp.hex and fp.hex != tr.hex):
@@ -320,7 +325,7 @@ class Links:
         plans = fc.swim.store.by_call
         for hx, ln in list(self.by_hex.items()):
             fp = plans.get(ln.cs)
-            if hx not in self.adsb.fixes or fp is None or fp.closed:
+            if hx not in self.adsb.fixes or fp is None or fp.closed or self._withheld(self.adsb.fixes[hx]):
                 self._drop(hx)
         cells = {}
 
@@ -342,7 +347,7 @@ class Links:
             if ln is not None and by_id is not None and by_id.callsign != ln.cs and tr.flight == by_id.callsign:
                 self._drop(hx)                             # it's on another flight now
                 ln = None
-            fp = plans.get(ln.cs) if ln is not None else self._candidate(tr, grid)
+            fp = None if self._withheld(tr) else plans.get(ln.cs) if ln is not None else self._candidate(tr, grid)
             if fp is None:
                 continue
             other = self.owner.get(fp.callsign)

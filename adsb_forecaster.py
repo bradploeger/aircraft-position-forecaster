@@ -119,6 +119,8 @@ GS_LIMIT_BY_TYPE = {t: kt for kt, types in GS_LIMITS.values() for t in types.spl
 GS_LIMIT_BY_CATEGORY = {"A7": 220.0, "B1": 200.0, "B4": 200.0}   # type unknown: helicopter, glider, ultralight
 SAME_PLANE_NM = 30.0           # two fixes this much further apart than MAX_GS_KT covers are two aircraft; generous,
                                # because some FAA positions are a minute or more older than they say
+ADSB_JUMP_NM = 5.0             # the same between two ADS-B fixes, which are more exact: further than this has to be
+                               # confirmed by a second report
 MIN_SPEED_GAP_S = 5.0          # fixes closer together than this can't tell how fast an aircraft is going
 LANDED_GRACE_S = 120.0         # keep an aircraft this long after its forecast landing (same as feed_server.py)
 LOST_LOW_S = 90.0              # last seen this low next to an airport: assume it landed after this long
@@ -763,11 +765,12 @@ def speed_between(old, t, lat, lon):
     return min(old.gs, MAX_GS_KT)
 
 
-def same_plane(tr, t, lat, lon):
+def same_plane(tr, t, lat, lon, spare_nm=SAME_PLANE_NM):
     """Whether one aircraft could have been at both the track's last fix and this one."""
-    if abs(lat - tr.lat) < 0.3 and abs(lon - tr.lon) < 0.3:      # nearly always, and much quicker: within 26 NM
+    near = spare_nm / 100.0                            # degrees
+    if abs(lat - tr.lat) < near and abs(lon - tr.lon) < near:    # nearly always, and much quicker: within 0.85 spare_nm
         return True
-    reach = MAX_GS_KT * abs(t - tr.t) / 3600.0 + SAME_PLANE_NM
+    reach = MAX_GS_KT * abs(t - tr.t) / 3600.0 + spare_nm
     return float(haversine_nm(tr.lat, tr.lon, lat, lon)) <= reach
 
 
@@ -1166,6 +1169,7 @@ class Forecaster:
         self.swim = swim                       # swim_ingest.SwimFusion or None
         self.gate = gate                       # ladd.LaddGate: which aircraft are listed, and keeps them out of the FAA data
         self.gate_version = -1                 # its version when the tracks were last checked against it
+        self.unconfirmed: dict[str, Track] = {}    # ICAO address -> an ADS-B fix its track couldn't have reached
         self.uids: dict[str, str] = {}         # track key -> its ICAO-registration-type identifier (see uid)
         self.call_hex: dict[str, tuple] = {}   # callsign -> (hex, time), learned from ADS-B
         self.db = None                         # AircraftDB, set by run()
@@ -1496,10 +1500,12 @@ class Forecaster:
                 continue
             if tr.src == "swim" or gate.listed(tr.hex, callsign=tr.flight):    # the next ADS-B report starts it afresh
                 del self.tracks[key]                                           # in adsb_only
+                gate.late += gate.open and (tr.src == "swim" or tr.route is not None)
             elif tr.route is not None or tr.dep or tr.arr:
                 tr.route, tr.dep, tr.arr = None, "", ""
                 tr.phase = classify(tr)
                 tr.__dict__.pop("_feed", None)
+                gate.late += gate.open
         self.to_learn = [(a, b) for a, b in self.to_learn if gate.open and not gate.faa_listed(b.hex, b.flight)]
 
     def _split(self, ac, t_now, now):
@@ -1520,8 +1526,17 @@ class Forecaster:
         return others
 
     def listed_with_faa_data(self) -> int:
-        """Listed aircraft on this side, which has FAA data: 0 unless something is wrong. For the hourly check in
-        ladd_log.jsonl."""
+        """Listed aircraft still on this side, which has FAA data, after _strip_listed: 0 unless something is wrong. For
+        the hourly check in ladd_log.jsonl. Looks again if another turned out to be listed meanwhile: FAA messages
+        keep arriving on their own threads."""
+        for _ in range(5):
+            self._strip_listed()
+            n = self._count_listed()
+            if not n or self.gate.version == self.gate_version:
+                break
+        return n
+
+    def _count_listed(self) -> int:
         n = sum(1 for tr in self.tracks.values() if self.gate.listed(tr.hex, callsign=tr.flight) or (
             (tr.src == "swim" or tr.route is not None or tr.dep or tr.arr) and self.gate.faa_listed(tr.hex, tr.flight)))
         return n + (self.swim.store.listed_count() if self.swim is not None else 0)
@@ -1548,6 +1563,8 @@ class Forecaster:
         """The track's flight plan, or None; fills in the assigned altitude."""
         if self.swim is None or swim_mod is None:
             return None
+        if self.gate is not None and self.gate.faa_listed(tr.hex, tr.flight):
+            return None        # it uses a listed aircraft's call sign, so it may be that aircraft under another address
         fp = self.swim.plan_for(None if tr.hex.startswith("~") else tr.hex, tr.flight)
         if fp is None:
             return None
@@ -1679,6 +1696,23 @@ class Forecaster:
             for o, a1, b1 in zip(sub, er, ed):
                 self.err.update_ab(route_class(o), float(a1), float(b1))
 
+    def _confirmed(self, hx, old, t, lat, lon) -> bool:
+        """False for an ADS-B fix the track couldn't have reached, until a second, later one agrees with it: old
+        and garbled positions come through now and then, looking new. A position repeated exactly doesn't count
+        as a second one unless the aircraft is on the ground, because old positions do repeat."""
+        if same_plane(old, t, lat, lon, ADSB_JUMP_NM if old.src == "adsb" else SAME_PLANE_NM):
+            self.unconfirmed.pop(hx, None)
+            return True
+        first = self.unconfirmed.get(hx)
+        if first is not None:
+            if t <= first.t + 0.5:                         # the same report again
+                return False
+            moved = (lat, lon) != (first.lat, first.lon)
+            if (moved or first.on_ground) and same_plane(first, t, lat, lon, ADSB_JUMP_NM):
+                del self.unconfirmed[hx]
+                return True
+        return False
+
     # -- ingest
     def ingest(self, cand: Candidate, data: dict, now: float):
         t_now = data.get("now", now * 1000) / 1000.0
@@ -1707,6 +1741,15 @@ class Forecaster:
                 continue
             t_fix = t_now - float(seen_pos)
             old = self.tracks.get(hx)
+            alt_raw = a.get("alt_baro", a.get("alt_geom"))
+            on_ground = alt_raw == "ground"
+            if old is not None and not (old.src == "adsb" and t_fix <= old.t + 0.5) \
+                    and not self._confirmed(hx, old, t_fix, lat, lon):
+                held = self.unconfirmed.get(hx)
+                if held is None or t_fix > held.t + 0.5:
+                    self.unconfirmed[hx] = Track(hx, t_fix, float(lat), float(lon), 0.0, 0.0, 0.0, on_ground=on_ground)
+                old.last_query_t = t_now
+                continue
             if old is not None and old.src == "swim" and not same_plane(old, t_fix, lat, lon):
                 self._evict(hx)                            # radar put another aircraft under this one's address
                 old = None
@@ -1715,8 +1758,6 @@ class Forecaster:
             if old is not None and (t_fix <= old.t + 0.5 if old.src == "adsb" else t_fix < old.t - self.radar_age(old.phase)):
                 old.last_query_t = t_now
                 continue
-            alt_raw = a.get("alt_baro", a.get("alt_geom"))
-            on_ground = alt_raw == "ground"
             alt = 0.0 if on_ground else float(alt_raw) if alt_raw is not None else old.alt if old else 0.0
             gs, trk = a.get("gs"), a.get("track", a.get("true_heading"))
             if gs is None or trk is None:
@@ -1759,9 +1800,12 @@ class Forecaster:
             del self.tracks[hx]
         for k in [k for k in self.uids if k not in self.tracks]:
             del self.uids[k]
+        for k in [k for k in self.unconfirmed if k not in self.tracks]:
+            del self.unconfirmed[k]
 
     # -- reporting
     def snapshot(self, now, lead_s: float = 0.0):
+        self._strip_listed()                               # any that turned out to be listed since the last look
         trs = list(self.tracks.values())
         if not trs:
             return []
@@ -1821,6 +1865,7 @@ class Forecaster:
     def feed_data(self, now):
         """The public traffic feed. The two sides meet here and nowhere else: this side, which has FAA data and no
         listed aircraft, then, only if show_listed is on, the listed ones from adsb_only."""
+        self._strip_listed()                               # any that turned out to be listed since the last look
         omax = self.observed_max_s(now)
         meta, P, S = self._feed_arrays(now, omax)
         if self.show_listed:

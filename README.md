@@ -153,6 +153,13 @@ address and the registration that came with it. If the address is on the LADD li
 Every aircraft has an `id` made of its ICAO address, registration and type (`a1b2c3-N301DN-A321`). Registration and
 type are mostly looked up by address, so they can't separate two aircraft by themselves: the check above does.
 
+### ADS-B positions that can't be right
+
+Now and then an old or garbled ADS-B position comes through looking new. One the aircraft couldn't have reached at
+700 knots, with 5 NM to spare (`ADSB_JUMP_NM`; 30 NM when its last fix was radar), is held until a second report agrees
+with it, and the aircraft carries on from its last good fix. A good report in between clears it. An airborne aircraft
+repeating exactly the same position doesn't count as agreeing.
+
 ### What a radar fix is worth
 
 When a SWIM radar fix arrives within 5 s of an ADS-B fix for the same aircraft, the forecaster measures how
@@ -309,7 +316,8 @@ forecast or saved. Everything from SWIM goes through one function, `FlightPlanSt
 A flight is dropped when its call sign, registration or ICAO address is on the FAA's list (which can hold call signs as well as
 registrations) or has a LADD flag in the community aircraft database or adsb.lol's data. Some FAA messages have only a call sign,
 such as `EJA123`: those are dropped once ADS-B, or another FAA message, has shown a listed aircraft using it. Until then nothing in
-them says whose they are.
+them says whose they are. An aircraft that isn't listed but uses such a call sign gets no FAA data either: it may be the listed one
+under another address.
 
 It fails closed. All FAA data is dropped unread, and forecasts stop, while the list is more than 45 days old, has fewer than 1,000
 registrations (cut short, or a sign-in page saved by mistake), or has gone missing. Before the list has been installed for the first
@@ -338,7 +346,9 @@ fixes at least a minute old).
 `python3 ladd.py` shows the figures and the log:
 
 - `ladd_log.jsonl` has a line an hour with how many FAA flight messages were checked and dropped, which list was in use (its
-  checksum and date), and how many listed aircraft an hourly search of the FAA side found, which should always be 0. It names no aircraft.
+  checksum and date). It names no aircraft. "Late" is how many aircraft had FAA data before anything showed they are listed (a
+  call-sign-only message, above): what they had is removed at once, before the next feed is written. "Found" is how many an hourly
+  search still found on the FAA side after that, which should always be 0.
 - `ladd_stats.json` has the number of different listed aircraft dropped in the last 24 hours. Repeats are spotted with 24 hourly Bloom
   filters, kept only in memory, each with its own random key and random noise in it, and thrown away after 24 hours. So nothing can say
   which aircraft they were, and the count starts over after a restart.

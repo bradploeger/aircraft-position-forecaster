@@ -131,10 +131,37 @@ class Speed(unittest.TestCase):
         tr = self.ingest(track(NOW - 60), report(0, *ahead(7.5), gs=440.0))
         self.assertEqual(tr.gs, 440.0)
 
-    def test_a_jump_keeps_the_aircraft_at_its_new_position(self):
-        lat, lon = ahead(300)
-        tr = self.ingest(track(NOW - 60), report(0, lat, lon))
-        self.assertEqual((tr.lat, tr.lon, tr.gs), (lat, lon, 450.0))
+    def reports(self, *fixes):
+        """ADS-B reports (seconds after NOW, NM ahead) for an aircraft at 0 NM, 450 kt: where it is after each."""
+        self.fc.tracks["abc123"] = track()
+        out = []
+        for s, nm, *kw in fixes:
+            lat, lon = ahead(nm)
+            ac = report(0, lat, lon, **(kw[0] if kw else {}))
+            self.fc.ingest(self.fc.cands[0], {"now": (NOW + s) * 1000, "ac": [ac]}, NOW + s)
+            tr = self.fc.tracks["abc123"]
+            out.append(round(float(af.haversine_nm(40.0, -100.0, tr.lat, tr.lon))))
+        return out
+
+    def test_a_jump_and_back_is_ignored(self):
+        """45 NM off for one report, as UAL217 was."""
+        self.assertEqual(self.reports((20, 2), (27, -45), (80, 10), (87, -45), (140, 17)), [2, 2, 10, 10, 17])
+        self.assertEqual(self.fc.unconfirmed, {})
+
+    def test_a_jump_is_followed_once_a_second_report_agrees(self):
+        self.assertEqual(self.reports((60, 300), (120, 307)), [0, 307])
+        self.assertAlmostEqual(self.fc.tracks["abc123"].gs, 450.0)           # not the speed of the jump
+
+    def test_an_old_position_repeated_is_not_agreement(self):
+        self.assertEqual(self.reports((60, 300), (60, 300), (120, 300), (180, 300)), [0, 0, 0, 0])
+        ground = {"alt_baro": "ground", "gs": 0}
+        self.assertEqual(self.reports((240, 300, ground), (300, 300, ground)), [0, 300])
+
+    def test_held_reports_are_forgotten_with_the_aircraft(self):
+        self.reports((60, 300))
+        self.assertEqual(set(self.fc.unconfirmed), {"abc123"})
+        self.fc.expire(NOW + 3600)
+        self.assertEqual(self.fc.unconfirmed, {})
 
 
 if __name__ == "__main__":

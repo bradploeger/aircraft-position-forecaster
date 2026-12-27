@@ -24,6 +24,7 @@ through `https://msclo.arkturis.com`. The old address, `https://ads-b.arkturis.c
 | `maps.py`, `aloft.py` | The national surface maps from airport reports (temperature, wind, visibility and the rest), and winds aloft from the GFS model |
 | `forecast.py` | The next two days at the ground from the GFS model, every 3 hours, for the point report. About 340 MB of downloads a day; `--no-forecast` turns it off |
 | `point.py` | The weather at a point, `/v2/weather/{lat}/{lon}`: every MSCLO product read at one place, with radar at each height. An estimate, and every answer says so |
+| `tools/score_clouds.py` | Scores moving the clouds: still, measured motion, winds aloft and the GFS model, against the satellite pictures 15 minutes to 3 hours later |
 | `tools/score_point.py` | Scores the point report against airports held back from it, the weather they saw, aircraft reports, and any other network's stations given as a CSV |
 | `goes.py` | GOES-East and GOES-West cloud layers: download, decoding, fixed-grid reprojection with parallax removed, and merging, for `cloud3d.py` (`satclouds.py` stays GOES-East only, as served in `/v2/clouds`) |
 | `cloud3d.py` | MSCLO, the 3D clouds, rain and snow at `/v2/clouds/us`: satellite cloud layers, airport cloud bases and MRMS radar in one volume, and the two-hour loop. Run it on its own to build one |

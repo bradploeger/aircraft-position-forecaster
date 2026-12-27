@@ -29,6 +29,7 @@ import maps
 
 KM_FT = 3280.84
 STATION_MAX_NM = maps.GAP_KM / 1.852    # the nearest station's report is used out to here, as in the visibility map
+ISA_FT, ISA_POWER, ISA_INHG = 145442.16, 0.190263, 29.92126       # the standard atmosphere up to 36,000 ft
 PRECIP_DBZ = 20                         # weaker echoes are mostly drizzle that dries up, insects or clutter
 LOW_FT = 5000                           # rain or snow at the ground is judged by the strongest echo this far up: far from a
                                         # radar its beam passes over the lowest heights, which then look empty
@@ -124,7 +125,21 @@ def station(lat, lon, clouds, now):
     return best
 
 
-def surface(lat, lon, m, clouds, now):
+def pressure_altitude(ft, altimeter_inhg):
+    """Feet in the standard atmosphere where the pressure is the one at `ft` with this altimeter setting."""
+    return ISA_FT - (ISA_FT - ft) * (altimeter_inhg / ISA_INHG) ** ISA_POWER
+
+
+def density_altitude(pressure_ft, temp_c, dew_c=None):
+    """Feet in the standard atmosphere where the air is as thin as it is here, below 36,000 ft. Dry air, as E6Bs and aircraft
+    manuals have it, or with a dew point, counting the humidity too (damp air is lighter)."""
+    p = (1 - pressure_ft / ISA_FT) ** (1 / ISA_POWER)                            # of the standard sea-level pressure
+    vapor = 0 if dew_c is None else 6.112 * math.exp(17.67 * dew_c / (dew_c + 243.5)) / (p * ISA_INHG * maps.MB_PER_INHG)
+    density = p * 288.15 / (temp_c + 273.15) * (1 - 0.378 * vapor)
+    return ISA_FT * (1 - density ** (ISA_POWER / (1 - ISA_POWER)))
+
+
+def surface(lat, lon, m, clouds, now, ground=None):
     out, when = {}, None
     gz = dict(m.gz) if m is not None else {}
 
@@ -150,6 +165,14 @@ def surface(lat, lon, m, clouds, now):
     if got:
         out["pressure_mb"] = round(got[1][0], 1)
         out["altimeter_inhg"] = round(got[1][0] / maps.MB_PER_INHG, 2)
+        if ground is not None:
+            high = pressure_altitude(ground, out["altimeter_inhg"])
+            out["pressure_altitude_ft"] = int(round(high, -1))
+            if "temp_f" in out:
+                c = [(out[k] - 32) / 1.8 for k in ("temp_f", "dew_point_f") if k in out]
+                out["density_altitude_dry_ft"] = int(round(density_altitude(high, c[0]), -1))
+                if len(c) == 2:
+                    out["density_altitude_ft"] = int(round(density_altitude(high, *c), -1))
     got = at("wind")
     if got:
         out["wind"] = wind(*got[1])
@@ -172,18 +195,50 @@ def surface(lat, lon, m, clouds, now):
     return out or None
 
 
-def sky(lat, lon, vol, ground, clouds=None):
+def column(lat, lon, vol, motion=None, hours=0.0):
+    """The cloud fraction (0..1, NaN = no data) at each height over a point, `hours` after the picture: each height is read
+    where its cloud was then, back along the motion measured from the pictures (motion.py). None outside the grid."""
+    from cloud3d import DZ, Z0
     g = vol.grid
     y, x = (g.north - lat) / g.step, (lon - g.west) / g.step
     if not (0 <= y <= g.ny - 1 and 0 <= x <= g.nx - 1):
         return None
-    j, i = int(y), int(x)
-    cut = vol.cloud[:, j:j + 2, i:i + 2].astype(np.float32)
-    cut[cut == 255] = np.nan
-    f = bilinear(cut, g.north - j * g.step, g.west + i * g.step, g.step, lat, lon) / 100
-    if np.isnan(f).all():
-        return None
+
+    def read(k, y, x):
+        j, i = min(int(y), g.ny - 2), min(int(x), g.nx - 2)
+        cut = vol.cloud[k:k + 1, j:j + 2, i:i + 2].astype(np.float32)
+        cut[cut == 255] = np.nan
+        return float(bilinear(cut, g.north - j * g.step, g.west + i * g.step, g.step, g.north - y * g.step, g.west + x * g.step)[0]) / 100
+
+    out = np.full(len(vol.cloud), np.nan)
+    for k in range(len(out)):
+        rate = motion.rate_at(g, lat, lon, Z0 + k * DZ) if motion is not None and hours > 0 else None
+        if rate is not None:
+            out[k] = read(k, min(max(y - rate[0] * hours, 0), g.ny - 1), min(max(x - rate[1] * hours, 0), g.nx - 1))
+        if np.isnan(out[k]):
+            out[k] = read(k, y, x)
+    return out
+
+
+def cover_ahead(lat, lon, vol, ground, motion, now):
+    """A function: hours from now -> percent of the sky covered, carrying the clouds along their motion (NaN = unknown)."""
     from cloud3d import DZ, Z0
+    age = max(now - vol.time.timestamp(), 0) / 3600
+    above = Z0 + DZ * np.arange(len(vol.cloud)) + DZ / 2 > (ground or 0) / KM_FT
+
+    def at(hours):
+        f = column(lat, lon, vol, motion, age + hours)
+        f = f[above & ~np.isnan(f)] if f is not None else np.empty(0)
+        return float(f.max()) * 100 if len(f) else math.nan
+    return at
+
+
+def sky(lat, lon, vol, ground, clouds=None, motion=None, now=None):
+    from cloud3d import DZ, Z0
+    hours = max(now - vol.time.timestamp(), 0) / 3600 if now is not None and motion is not None and motion.dy is not None else 0.0
+    f = column(lat, lon, vol, motion, hours)
+    if f is None or np.isnan(f).all():
+        return None
     gkm = (ground or 0) / KM_FT
     layers = []
     for k, c in enumerate(f):
@@ -197,7 +252,7 @@ def sky(lat, lon, vol, ground, clouds=None):
             layers[-1]["pct"] = max(layers[-1]["pct"], round(float(c) * 100))
         else:
             layers.append({"cover": cover, "pct": round(float(c) * 100), "_base": base, "_top": top})
-    out = {"cover_pct": max((l["pct"] for l in layers), default=0), "ceiling_ft_agl": None, "layers": layers, "time": vol.meta["time"]}
+    out = {"cover_pct": max((l["pct"] for l in layers), default=0), "ceiling_ft_agl": None, "layers": layers, "time": vol.meta["time"], "carried_min": round(hours * 60)}
     for l in layers:
         b, t = l.pop("_base") * KM_FT, l.pop("_top") * KM_FT
         l["base_ft_msl"], l["top_ft_msl"] = round(b, -2), round(t, -2)
@@ -295,12 +350,13 @@ def report(lat, lon, clouds=None, surface_maps=None, cloud3d=None, storms=None, 
     ground = ground_ft(lat, lon, surface_maps)
     vol = cloud3d.current() if cloud3d is not None else None        # asking keeps their downloads going
     scan = storms.current() if storms is not None else None
+    moving = getattr(cloud3d, "motion", None)
     parts, loading = {}, []
-    parts["surface"] = surface(lat, lon, surface_maps, clouds, now)
-    parts["sky"] = sky(lat, lon, vol, ground, clouds) if vol is not None else None
+    parts["surface"] = surface(lat, lon, surface_maps, clouds, now, ground)
+    parts["sky"] = sky(lat, lon, vol, ground, clouds, moving, now) if vol is not None else None
     parts["radar"] = radar(lat, lon, scan, ground, (parts["surface"] or {}).get("temp_f")) if scan is not None else None
     parts["aloft"] = winds(lat, lon, aloft.gz, ground) if aloft is not None and aloft.gz is not None else None
-    parts["forecast"] = forecast.at(lat, lon, ground, now) if forecast is not None and forecast.steps else None
+    parts["forecast"] = forecast.at(lat, lon, ground, now, cover_ahead(lat, lon, vol, ground, moving, now) if vol is not None and moving is not None and moving.dy is not None else None) if forecast is not None and forecast.steps else None
     if surface_maps is not None and not surface_maps.gz:
         loading.append("surface")
     if cloud3d is not None and vol is None and not cloud3d.error:

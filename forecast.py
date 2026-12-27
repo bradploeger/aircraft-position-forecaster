@@ -24,6 +24,10 @@ AHEAD_H, EVERY_H = 48, 3
 ATTRIBUTION = aloft.ATTRIBUTION
 FIELDS = {("TMP", "2 m above ground"): "temp_c", ("UGRD", "10 m above ground"): "u", ("VGRD", "10 m above ground"): "v",
           ("GUST", "surface"): "gust", ("TCDC", "entire atmosphere"): "cloud"}
+# How much the model's cloud cover counts, by hours ahead; the rest is today's clouds carried along their motion.
+# Chosen on 6 December days and checked on 6 others (tools/score_clouds.py): the clouds alone win for the first hour.
+MODEL_SHARE = ((0, 1, 3), (0.0, 0.0, 0.5))
+NOWCAST_H = 3                           # past this, the model alone
 WET_MM_H = 0.1                          # less than this, averaged over 3 hours and a cell, is called dry
 MODERATE_MM_H, HEAVY_MM_H = 2.5, 7.6    # NWS rain intensities
 
@@ -95,8 +99,9 @@ class Forecast:
             break
         return bool(self.steps)
 
-    def at(self, lat, lon, ground_ft=None, now=None):
-        """The forecast for a point: {"run", "hours": [...], "attribution"}, or None."""
+    def at(self, lat, lon, ground_ft=None, now=None, cover_ahead=None):
+        """The forecast for a point: {"run", "hours": [...], "attribution"}, or None. cover_ahead: hours from now -> percent
+        of the sky covered if the clouds there now keep moving (point.py), for the first hours."""
         from point import bilinear, precip_kind, wind         # point.py imports nothing from here
         now = time.time() if now is None else now
         run, steps, ground = self.run_time, self.steps, self.ground
@@ -110,6 +115,11 @@ class Forecast:
             mm = get(f["mm_h"])
             h = {"t": int(t.timestamp()), "temp_f": temp_f, "wind": wind(get(f["u"]), get(f["v"])), "gust_kt": round(get(f["gust"])),
                  "cover_pct": round(get(f["cloud"])), "precip": "none", "precip_in": round(mm * EVERY_H / 25.4, 2)}
+            ahead = (t.timestamp() - now) / 3600
+            seen = cover_ahead(ahead) if cover_ahead is not None and ahead <= NOWCAST_H else math.nan
+            if not math.isnan(seen):
+                share = float(np.interp(ahead, *MODEL_SHARE))
+                h["cover_pct"] = round(share * get(f["cloud"]) + (1 - share) * seen)
             if mm >= WET_MM_H:
                 h["precip"] = ("light " if mm < MODERATE_MM_H else "moderate " if mm < HEAVY_MM_H else "heavy ") + precip_kind(temp_f)
             hours.append(h)

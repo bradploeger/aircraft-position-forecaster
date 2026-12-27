@@ -172,18 +172,50 @@ def surface(lat, lon, m, clouds, now):
     return out or None
 
 
-def sky(lat, lon, vol, ground, clouds=None):
+def column(lat, lon, vol, motion=None, hours=0.0):
+    """The cloud fraction (0..1, NaN = no data) at each height over a point, `hours` after the picture: each height is read
+    where its cloud was then, back along the motion measured from the pictures (motion.py). None outside the grid."""
+    from cloud3d import DZ, Z0
     g = vol.grid
     y, x = (g.north - lat) / g.step, (lon - g.west) / g.step
     if not (0 <= y <= g.ny - 1 and 0 <= x <= g.nx - 1):
         return None
-    j, i = int(y), int(x)
-    cut = vol.cloud[:, j:j + 2, i:i + 2].astype(np.float32)
-    cut[cut == 255] = np.nan
-    f = bilinear(cut, g.north - j * g.step, g.west + i * g.step, g.step, lat, lon) / 100
-    if np.isnan(f).all():
-        return None
+
+    def read(k, y, x):
+        j, i = min(int(y), g.ny - 2), min(int(x), g.nx - 2)
+        cut = vol.cloud[k:k + 1, j:j + 2, i:i + 2].astype(np.float32)
+        cut[cut == 255] = np.nan
+        return float(bilinear(cut, g.north - j * g.step, g.west + i * g.step, g.step, g.north - y * g.step, g.west + x * g.step)[0]) / 100
+
+    out = np.full(len(vol.cloud), np.nan)
+    for k in range(len(out)):
+        rate = motion.rate_at(g, lat, lon, Z0 + k * DZ) if motion is not None and hours > 0 else None
+        if rate is not None:
+            out[k] = read(k, min(max(y - rate[0] * hours, 0), g.ny - 1), min(max(x - rate[1] * hours, 0), g.nx - 1))
+        if np.isnan(out[k]):
+            out[k] = read(k, y, x)
+    return out
+
+
+def cover_ahead(lat, lon, vol, ground, motion, now):
+    """A function: hours from now -> percent of the sky covered, carrying the clouds along their motion (NaN = unknown)."""
     from cloud3d import DZ, Z0
+    age = max(now - vol.time.timestamp(), 0) / 3600
+    above = Z0 + DZ * np.arange(len(vol.cloud)) + DZ / 2 > (ground or 0) / KM_FT
+
+    def at(hours):
+        f = column(lat, lon, vol, motion, age + hours)
+        f = f[above & ~np.isnan(f)] if f is not None else np.empty(0)
+        return float(f.max()) * 100 if len(f) else math.nan
+    return at
+
+
+def sky(lat, lon, vol, ground, clouds=None, motion=None, now=None):
+    from cloud3d import DZ, Z0
+    hours = max(now - vol.time.timestamp(), 0) / 3600 if now is not None and motion is not None and motion.dy is not None else 0.0
+    f = column(lat, lon, vol, motion, hours)
+    if f is None or np.isnan(f).all():
+        return None
     gkm = (ground or 0) / KM_FT
     layers = []
     for k, c in enumerate(f):
@@ -197,7 +229,7 @@ def sky(lat, lon, vol, ground, clouds=None):
             layers[-1]["pct"] = max(layers[-1]["pct"], round(float(c) * 100))
         else:
             layers.append({"cover": cover, "pct": round(float(c) * 100), "_base": base, "_top": top})
-    out = {"cover_pct": max((l["pct"] for l in layers), default=0), "ceiling_ft_agl": None, "layers": layers, "time": vol.meta["time"]}
+    out = {"cover_pct": max((l["pct"] for l in layers), default=0), "ceiling_ft_agl": None, "layers": layers, "time": vol.meta["time"], "carried_min": round(hours * 60)}
     for l in layers:
         b, t = l.pop("_base") * KM_FT, l.pop("_top") * KM_FT
         l["base_ft_msl"], l["top_ft_msl"] = round(b, -2), round(t, -2)
@@ -295,12 +327,13 @@ def report(lat, lon, clouds=None, surface_maps=None, cloud3d=None, storms=None, 
     ground = ground_ft(lat, lon, surface_maps)
     vol = cloud3d.current() if cloud3d is not None else None        # asking keeps their downloads going
     scan = storms.current() if storms is not None else None
+    moving = getattr(cloud3d, "motion", None)
     parts, loading = {}, []
     parts["surface"] = surface(lat, lon, surface_maps, clouds, now)
-    parts["sky"] = sky(lat, lon, vol, ground, clouds) if vol is not None else None
+    parts["sky"] = sky(lat, lon, vol, ground, clouds, moving, now) if vol is not None else None
     parts["radar"] = radar(lat, lon, scan, ground, (parts["surface"] or {}).get("temp_f")) if scan is not None else None
     parts["aloft"] = winds(lat, lon, aloft.gz, ground) if aloft is not None and aloft.gz is not None else None
-    parts["forecast"] = forecast.at(lat, lon, ground, now) if forecast is not None and forecast.steps else None
+    parts["forecast"] = forecast.at(lat, lon, ground, now, cover_ahead(lat, lon, vol, ground, moving, now) if vol is not None and moving is not None and moving.dy is not None else None) if forecast is not None and forecast.steps else None
     if surface_maps is not None and not surface_maps.gz:
         loading.append("surface")
     if cloud3d is not None and vol is None and not cloud3d.error:

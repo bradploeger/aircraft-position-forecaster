@@ -313,7 +313,7 @@ This made-up example leaves out most of the levels:
                "visibility_mi": 6, "visibility_from": { "id": "KBFI", "nm": 3.3, "t": 1798397580, "wx": "-RA" } },
   "sky": { "cover_pct": 88, "ceiling_ft_agl": 3900, "ceiling_from": { "id": "KBFI", "nm": 3.3, "t": 1798397580, "layers": [["BKN", 3900]] },
            "layers": [ { "cover": "BKN", "pct": 88, "base_ft_msl": 4100, "top_ft_msl": 27100, "base_ft_agl": 4000, "top_ft_agl": 27000 } ],
-           "time": "2026-12-27T19:21:18Z" },
+           "time": "2026-12-27T19:21:18Z", "carried_min": 12 },
   "radar": { "dbz": 23, "max_dbz": 23, "precip": "light rain", "echo_top_ft_msl": 4900, "time": "2026-12-27T19:28:36Z",
              "profile": [ { "ft_agl": 1500, "ft_msl": 1600, "dbz": 22 }, { "ft_agl": 3200, "ft_msl": 3300, "dbz": 23 } ] },
   "aloft": { "levels": [ { "ft_msl": 2500, "ft_agl": 2400, "mb": 925, "kt": 19, "dir": 186, "temp_c": 5 } ],
@@ -331,14 +331,14 @@ This made-up example leaves out most of the levels:
 | `elev_ft` | The ground's average height over that 0.1° cell. On a mountainside it can be well off the exact spot's |
 | `surface` | From the [national maps](#endpoints), at `elev_ft`. `wind.dir` is where the wind comes from, in degrees true; left out when it's calm |
 | `visibility_mi`, `visibility_from` | The nearest station's newest report, within 86 nm: `10` means 10 or more. `t` is when it reported, `wx` its weather codes |
-| `sky.layers` | Cloud above the ground, bottom to top, from the [3D clouds](#3d-clouds): `FEW`, `SCT`, `BKN` or `OVC`, the percent of the sky covered, base and top. Heights are coarse (about 1,600 ft) |
+| `sky.layers` | Cloud above the ground, bottom to top, from the [3D clouds](#3d-clouds): `FEW`, `SCT`, `BKN` or `OVC`, the percent of the sky covered, base and top. Heights are coarse (about 1,600 ft). The satellite picture at `time` is carried `carried_min` minutes along the clouds' [measured motion](#the-loop), to now |
 | `ceiling_ft_agl` | The lowest `BKN` or `OVC` cloud, from the nearest station within 30 nm (`ceiling_from`, with its own `layers` in feet above it), or from `layers` when there's none. `null` means no ceiling. It can differ from `layers`, and is the better of the two near the ground |
 | `radar.profile` | The strongest echo at each height above the ground within the 0.1° cell, up to 62,300 ft. `0` means no echo **or no radar coverage**: far from a radar the lowest heights are often empty |
 | `radar.dbz`, `max_dbz` | The strongest echo in the lowest 5,000 ft, and at any height |
 | `radar.precip` | `none`, `aloft` (it isn't reaching the ground), or `light`, `moderate` or `heavy` with `rain`, `snow` or `rain or snow`, judged by the surface temperature |
 | `echo_top_ft_msl` | The highest echo of 18 dBZ or more, or `null` |
 | `aloft.levels` | Wind and temperature at seven pressure levels, without the ones under the ground. `time` is the hour the model gives them for |
-| `forecast.hours` | **A forecast**, unlike everything above, which is about now: every 3 hours for 48 hours, straight from NOAA's GFS model run `run`. `t` is in seconds since 1970. `precip` and `precip_in` (inches of water) cover the 3 hours up to `t`. The model's cells are about 25 km across, so it says when showers are likely around, not when one hits |
+| `forecast.hours` | **A forecast**, unlike everything above, which is about now: every 3 hours for 48 hours, from NOAA's GFS model run `run`. In the first 3 hours, `cover_pct` leans on the clouds there are now, carried along their measured motion. `t` is in seconds since 1970. `precip` and `precip_in` (inches of water) cover the 3 hours up to `t`. The model's cells are about 25 km across, so it says when showers are likely around, not when one hits |
 | `missing`, `loading` | The parts left out because there's no data, and the parts still on their way (`surface` can have visibility before the rest): ask again in a few seconds |
 
 Heights ending in `_msl` are feet above sea level; `_agl` is feet above the ground at the point. A field is left out when it isn't known.

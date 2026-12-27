@@ -116,6 +116,13 @@ def fill(v, ok):
     return np.where(ok, v, out)
 
 
+def _pair(x, n):
+    """The one or two whole steps around x (of n), and how much each counts."""
+    a = min(int(x), n - 1)
+    f = x - a
+    return ((a, 1 - f), (a + 1, f)) if f > 0 and a + 1 < n else ((a, 1.0),)
+
+
 class Motion:
     """The latest motion estimate, per height range, kept smooth from one picture to the next."""
 
@@ -136,6 +143,24 @@ class Motion:
         if self.dy is not None and self.dy.shape == dy.shape:
             dy, dx = KEEP * self.dy + (1 - KEEP) * dy, KEEP * self.dx + (1 - KEEP) * dx
         self.dy, self.dx, self.time = dy, dx, time
+
+    def rate_at(self, grid, lat, lon, km):
+        """How fast the weather at a point and height (km above sea level) is moving: (dy southward, dx eastward) in cells
+        an hour, read between the tile centres and between the height ranges' middles. None until there's an estimate."""
+        dy, dx = self.dy, self.dx
+        if dy is None or dx is None or dy.shape != dx.shape:
+            return None
+        rows, cols = centres(grid.ny, grid.nx)
+        k = float(np.interp(km, LAYER_MID_KM, range(len(LAYER_MID_KM))))
+        j = float(np.clip(((grid.north - lat) / grid.step - rows[0]) / TILE, 0, len(rows) - 1))
+        i = float(np.clip(((lon - grid.west) / grid.step - cols[0]) / TILE, 0, len(cols) - 1))
+        out = [0.0, 0.0]
+        for a, wa in _pair(k, len(LAYERS_KM)):
+            for b, wb in _pair(j, len(rows)):
+                for c, wc in _pair(i, len(cols)):
+                    out[0] += wa * wb * wc * float(dy[a, b, c])
+                    out[1] += wa * wb * wc * float(dx[a, b, c])
+        return out[0], out[1]
 
     def doc(self, grid, scale=0.5):
         """For the frames answer: the tile grid, and the rates as base64 int8 in units of `scale` cells per hour."""

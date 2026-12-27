@@ -79,7 +79,7 @@ def _num(v):
 
 def surface(text, now=None):
     """Surface readings from a metars.cache.csv file, newest report per station, for the national maps (maps.py):
-    [{"lat", "lon", "elev_m", "temp_c", "dew_c", "wind_dir", "wind_kt", "altim_inhg", "gust_kt", "vis_mi", "wx", "sky"}, ...].
+    [{"id", "t" (when it reported, seconds since 1970), "lat", "lon", "elev_m", "temp_c", "dew_c", "wind_dir", "wind_kt", "altim_inhg", "gust_kt", "vis_mi", "wx", "sky"}, ...].
     A reading the report doesn't give is None. wind_dir is None for variable wind. wx is the present-weather string
     ("-RA BR", "" for none); sky is the most cover reported, 0 clear ... 4 overcast (or the sky hidden)."""
     now = time.time() if now is None else now
@@ -103,7 +103,7 @@ def surface(text, now=None):
         vis, wx, raw = (r[i] if i is not None and i < len(r) else "" for i in idx[11:])
         vis = _num(vis.strip().rstrip("+"))
         sky = max([SKY[m] for m in re.findall(r"\b(SKC|CLR|NSC|NCD|FEW|SCT|BKN|OVC|VV)\d*", raw.split(" RMK")[0])] or [None], key=lambda v: -1 if v is None else v)
-        ob = {"lat": lat, "lon": lon, "elev_m": el if el is not None and -500 < el < 5000 else None,
+        ob = {"id": sid, "t": int(t), "lat": lat, "lon": lon, "elev_m": el if el is not None and -500 < el < 5000 else None,
               "temp_c": tc if tc is not None and -60 < tc < 60 else None,
               "dew_c": dc if dc is not None and -70 < dc < 40 else None,
               "wind_dir": wd if wd is not None and 0 <= wd <= 360 else None,

@@ -153,6 +153,7 @@ class Requests(unittest.TestCase):
         self.assertEqual(kind("/v2/storms/us"), "storms-us")
         self.assertEqual(kind("/v2/storms/40.6/-73.8/100"), "storms")
         self.assertEqual(kind("/v2/maps/us/temp"), "maps")
+        self.assertEqual(kind("/v2/weather/40.6/-73.8"), "weather")
         self.assertEqual(kind("/status.css"), "status")
         for k in status.TRAFFIC_TYPES + status.MSCLO_TYPES + status.OTHER_TYPES:
             self.assertIn(k, status.TYPE_NAMES)

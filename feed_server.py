@@ -42,9 +42,11 @@ Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
   /v2/clouds/us/at/{id}                 one picture from the loop (id like 20261225T1931Z), binary like /v2/clouds/us
   /v2/maps/us/{name}                    national surface maps from airport reports, rebuilt every 30 minutes, binary:
                                         see maps.py. name: temp, temp-elevation, feels-like, dew-point,
-                                        humidity, feel, hug, pressure, wind, and winds-aloft (from the GFS model
+                                        humidity, feel, hug, pressure, wind, visibility, and winds-aloft (from the GFS model
                                         every 6 hours: wind and temperature at seven levels, see aloft.py).
                                         503 until the first maps are built
+  /v2/weather/{lat}/{lon}               the weather at a point, read off every product above: surface, sky, radar at each
+                                        height, winds aloft, and a sentence or two. JSON; see point.py
   /health                               feed age and counts (for monitoring)
   /status                               status page for the forecaster and MSCLO (HTML, see status.py), with a plain count
                                         of requests per type per hour (no other detail, kept in requests.json); /v2/status
@@ -363,6 +365,7 @@ ROUTES = [
     (re.compile(r"^/v2/clouds/us/at/(\d{8}T\d{4}Z)/?$"), "frame"),
     (re.compile(rf"^/v2/clouds/3d/{NUM}/{NUM}/{NUM}/?$"), "cloud3d"),
     (re.compile(r"^/v2/storms/us/?$"), "storms"),
+    (re.compile(rf"^/v2/weather/{NUM}/{NUM}/?$"), "weather"),
     (re.compile(r"^/v2/maps/us/([a-z\-]+)/?$"), "maps"),
     (re.compile(rf"^/v2/storms/{NUM}/{NUM}/{NUM}/?$"), "storms"),
     (re.compile(r"^/v2/all/?$"), "all"),
@@ -525,6 +528,18 @@ class Handler(BaseHTTPRequestHandler):
             body = self.cloud3d.frame(m.group(1))
             # A past picture never changes, so it can be kept a long time
             return self._send_storms(body, max_age=86400) if body else self._send(404, {"msg": "that picture isn't in the loop (it keeps eight hours)"})
+        if kind == "weather":
+            lat, lon = (float(x) for x in m.groups())
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                return self._send(400, {"msg": "bad coordinates"})
+            # Rounded like every other location, and not counted as demand
+            import point
+            doc = point.report(round_coord(lat), round_coord(lon), self.clouds, self.maps, self.cloud3d, self.storms, self.aloft)
+            if doc is None:
+                return self._send(404, {"msg": "outside the lower 48"})
+            if len(doc["missing"]) == 4:
+                return self._send(503, {"msg": "no weather yet", "loading": bool(doc["loading"])}, max_age=0)
+            return self._send(200, doc, max_age=5 if doc["loading"] else 60)
         if kind == "maps":
             from maps import NAMES
             if m.group(1) == "winds-aloft":

@@ -3,7 +3,7 @@
 National surface maps for the lower 48, from airport reports (METARs).
 
 The airport reports are already downloaded every few minutes for the clouds (clouds.py). Every 30 minutes this turns
-them into five maps, served at /v2/maps/us/{name} and, with object storage on, published as msclo/maps/{name}.bin.gz:
+them into maps, served at /v2/maps/us/{name} and, with object storage on, published as msclo/maps/{name}.bin.gz:
 
   temp            air temperature, spread between airports (0.2 degree cells)
   temp-elevation  air temperature at the ground's real elevation (0.1 degree cells): see below
@@ -14,6 +14,8 @@ them into five maps, served at /v2/maps/us/{name} and, with object storage on, p
   hug             the HUG: the weather overall, 1 (dreadful) to 13 (perfect), with words for each in "words" (0.1 degree)
   pressure        sea-level pressure from the altimeter settings, in millibars (0.2 degree)
   wind            surface wind, east and north components in knots (0.2 degree)
+  visibility      how far you can see at the ground, in statute miles, 10 meaning 10 or more (0.1 degree): the nearest
+                  station's newest report, not a blend, since fog and showers are too patchy to average
 
 Spreading: each cell is a weighted average of the airports within REACH_KM, the nearer the heavier. A cell farther
 than GAP_KM from every airport is left blank (open ocean, deep Mexico).
@@ -30,7 +32,7 @@ Binary format, like the other national pictures: a little-endian uint32 header l
 plane one byte per cell, row by row from the north-west corner:
 
   header: {"nx", "ny", "nz": 1, "north", "west", "step", "planes": [...], "units", "offset", "scale", "no_data": 0,
-           "time", "stations", "attribution"}
+           "time", "stations", "attribution", "notice"}
   value = (byte - offset) * scale; byte 0 = no data
 
 These are sketches of the surface weather between airports, not forecasts or measurements at any one place.
@@ -52,7 +54,10 @@ FIT_PRIOR_KM2 = 0.04        # how strongly the fit leans on the standard lapse r
 LAPSE_C_KM, LAPSE_LIMITS = -6.5, (-10.0, 8.0)       # temperature change with height: standard, and the most believed
 DEW_LAPSE_C_KM, DEW_LIMITS = -2.0, (-8.0, 4.0)
 MB_PER_INHG = 33.8639
+VIS_MAX_MI = 10.0           # US stations report "10 miles or more" as 10
 ATTRIBUTION = "NOAA/NWS Aviation Weather Center METARs"
+NOTICE = ("Estimated conditions, extrapolated by a model from nearby data. May be incorrect. "
+          "Not for real-world flight planning or safety decisions.")
 ELEVATION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "elevation-0p1.bin.gz")
 
 
@@ -111,6 +116,17 @@ def spread(grid, slat, slon, v):
     for j, plat, plon, near in _rows(grid, slat, REACH_KM):
         if near.any():
             out[j] = _spread(_d2(plat, plon, slat[near], slon[near]), v[near])
+    return out
+
+
+def nearest(grid, slat, slon, v):
+    """Each grid cell gets the value of the station nearest to it: (ny, nx), NaN farther than GAP_KM from every one."""
+    out = np.full((grid.ny, grid.nx), np.nan)
+    for j, plat, plon, near in _rows(grid, slat, GAP_KM):
+        if near.any():
+            d2 = _d2(plat, plon, slat[near], slon[near])
+            k = d2.argmin(axis=1)
+            out[j] = np.where(d2[np.arange(len(k)), k] <= GAP_KM ** 2, v[near][k], np.nan)
     return out
 
 
@@ -228,7 +244,7 @@ def pack(grid, planes, units, offset, scale, when, stations):
     head = {"nx": grid.nx, "ny": grid.ny, "nz": 1, "north": grid.north, "west": grid.west, "step": grid.step,
             "planes": [n for n, _ in planes], "units": units, "offset": offset, "scale": scale, "no_data": 0,
             "time": datetime.fromtimestamp(when, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "stations": stations, "attribution": ATTRIBUTION}
+            "stations": stations, "attribution": ATTRIBUTION, "notice": NOTICE}
     body = b""
     for _, v in planes:
         ok = ~np.isnan(v)
@@ -270,6 +286,10 @@ def build(obs, when, elev_km=None):
     wu, wv = -spd * np.sin(dirs), -spd * np.cos(dirs)          # the direction is where the wind comes from
     if len(wrows) >= 50:
         out["wind"] = pack(COARSE, [("u", spread(COARSE, wla, wlo, wu)), ("v", spread(COARSE, wla, wlo, wv))], "kt", 128, 1, when, len(wrows))
+    rows, la, lo = col("vis_mi")
+    if len(rows) >= 50:
+        vis = nearest(FINE, la, lo, np.minimum(np.array([o["vis_mi"] for o in rows]), VIS_MAX_MI))
+        out["visibility"] = pack(FINE, [("visibility", vis)], "mi", 0, 0.05, when, len(rows))
     rows, la, lo = col("temp_c", "elev_m")
     if len(rows) >= 50 and elev_km is not None:
         sz = np.array([o["elev_m"] for o in rows]) / 1000
@@ -303,7 +323,7 @@ def build(obs, when, elev_km=None):
     return out
 
 
-NAMES = ("temp", "temp-elevation", "feels-like", "dew-point", "humidity", "feel", "hug", "pressure", "wind")
+NAMES = ("temp", "temp-elevation", "feels-like", "dew-point", "humidity", "feel", "hug", "pressure", "wind", "visibility")
 
 
 class Maps:

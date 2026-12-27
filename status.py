@@ -27,14 +27,14 @@ PHASE_NAMES = {"ground": "On the ground", "cruise": "Cruise", "climb_desc": "Cli
 
 # ----------------------------------------------------------------------------- request counts
 TRAFFIC_TYPES = ("point", "circle", "box", "all", "hex", "callsign", "reg", "traffic", "traffic-all", "routes")
-MSCLO_TYPES = ("clouds", "clouds-us", "clouds-3d", "frames", "frame", "storms-us", "storms", "maps")
+MSCLO_TYPES = ("clouds", "clouds-us", "clouds-3d", "frames", "frame", "storms-us", "storms", "maps", "weather")
 OTHER_TYPES = ("health", "status", "unknown")
 TYPE_NAMES = {"point": "Point (/v2/point)", "circle": "Circle (/v2/lat/lon/dist)", "box": "Box", "all": "All aircraft",
               "hex": "By hex", "callsign": "By callsign", "reg": "By registration",
               "traffic": "MSCLO Traffic near a point", "traffic-all": "MSCLO Traffic, all aircraft", "routes": "MSCLO Traffic routes",
               "clouds": "Airport clouds near a point", "clouds-us": "3D clouds, whole country", "clouds-3d": "3D clouds near a point",
               "frames": "Loop index", "frame": "Loop picture", "storms-us": "Radar, whole country", "storms": "Radar near a point",
-              "maps": "Surface maps and winds aloft", "health": "Health", "status": "Status page", "unknown": "Unknown address"}
+              "maps": "Surface maps and winds aloft", "weather": "Weather at a point", "health": "Health", "status": "Status page", "unknown": "Unknown address"}
 
 
 def group_of(kind):
@@ -266,7 +266,7 @@ def msclo_products(h):
         Product("Satellite cloud layers", sat, 20 * 60, about="GOES-East Cloud Cover Layers, every 5 minutes"),
         Product("Radar", storms, 20 * 60, on_demand_s=600, about="MRMS 3D radar, every 4 minutes while watched"),
         Product("3D clouds and rain", cloud3d, 20 * 60, on_demand_s=600, about="Every 5 minutes while watched, 8-hour loop"),
-        Product("Surface maps", maps, 45 * 60, about="10 national maps from airport reports, every 30 minutes"),
+        Product("Surface maps", maps, 45 * 60, about="National maps from airport reports, every 30 minutes"),
         Product("Winds aloft", aloft, 12 * 3600, about="GFS model, every 6 hours (age is from the model run)"),
         Product("Object storage", publisher, 3600, about="Uploads for the viewers"),
     ]

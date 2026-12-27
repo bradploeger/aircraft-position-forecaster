@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64, io, logging, math, re, threading, time, urllib.request
 from datetime import datetime, timedelta, timezone
 import numpy as np
+from memory import BUILD
 
 try:
     import h5py
@@ -153,7 +154,8 @@ class SatClouds:
         if key == self.key:
             return False
         data = self._get(f"{BUCKET}/{key}")
-        self.scan, self.key, self.data = Scan(decode(data), scan_time(key)), key, data
+        with BUILD:
+            self.scan, self.key, self.data = Scan(decode(data), scan_time(key)), key, data
         return True
 
     def run(self):

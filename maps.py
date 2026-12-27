@@ -44,6 +44,8 @@ from datetime import datetime, timezone
 
 import numpy as np
 
+from memory import BUILD
+
 EVERY_S = 1800              # new maps every 30 minutes (airports report about once an hour)
 RETRY_S = 60
 SOFT_KM = 25.0              # an airport's weight in spreading is 1 / (distance^2 + SOFT_KM^2) ...
@@ -144,13 +146,16 @@ def _fit(d2, z, v, prior, limits):
     return np.where(ok, a, np.nan), np.where(ok, b, prior)
 
 
+FIT_ROWS = 100             # stations fitted at a time: 1000 took 150 MB
+
+
 def at_elevation(grid, elev_km, slat, slon, sz, v, prior, limits):
     """v (measured at stations at heights sz km) at each grid cell's own height elev_km: (ny, nx), NaN where far."""
     # Each station's difference from its own neighbourhood's fit, so the map still matches the stations
     resid = np.empty(len(v))
-    for k in range(0, len(v), 1000):
-        a, b = _fit(_d2(slat[k:k + 1000], slon[k:k + 1000], slat, slon), sz, v, prior, limits)
-        resid[k:k + 1000] = v[k:k + 1000] - (a + b * sz[k:k + 1000])
+    for k in range(0, len(v), FIT_ROWS):
+        a, b = _fit(_d2(slat[k:k + FIT_ROWS], slon[k:k + FIT_ROWS], slat, slon), sz, v, prior, limits)
+        resid[k:k + FIT_ROWS] = v[k:k + FIT_ROWS] - (a + b * sz[k:k + FIT_ROWS])
     out = np.full((grid.ny, grid.nx), np.nan)
     for j, plat, plon, near in _rows(grid, slat, 2.5 * FIT_KM):
         if not near.any():
@@ -339,7 +344,8 @@ class Maps:
         obs = list(self.clouds.surface) if self.clouds else []
         if len(obs) < 50:
             return False            # the airport reports haven't arrived yet
-        made = build(obs, self.clouds.loaded or time.time(), self.elev)
+        with BUILD:
+            made = build(obs, self.clouds.loaded or time.time(), self.elev)
         for name, body in made.items():
             gz = gzip.compress(body, 6)
             self.gz[name] = gz

@@ -78,6 +78,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 import numpy as np
 
+import memory
 from circles import CIRCLES, circle_for, DemandRecorder
 import status
 from clouds import Clouds, MAX_RADIUS_NM as CLOUDS_MAX_NM
@@ -732,6 +733,7 @@ def main():
     ap.add_argument("--no-forecast", dest="forecast", action="store_false", help="don't add the two-day forecast to /v2/weather (about 340 MB of downloads a day)")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    memory.tune()
     Handler.feed = Feed(args.feed)
     Handler.feed.refresh()
     Handler.tracks = Tracks(args.layers or os.path.join(os.path.dirname(os.path.abspath(args.feed)), "layers.npz"))

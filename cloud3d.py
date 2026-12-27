@@ -25,12 +25,13 @@ are the first cell's centre in degrees, z0 and dz are km above sea level. A cell
 height, except the lowest, which reaches down to sea level.
 """
 from __future__ import annotations
-import gzip, json, logging, math, struct, threading, time
+import gzip, json, logging, math, struct, threading, time, zlib
 from collections import OrderedDict
 from datetime import datetime, timezone
 import numpy as np
 import goes
 import motion
+from memory import BUILD
 
 Z0, DZ, NZ = 0.5, 0.5, 28           # km above sea level: 0.5 to 14 km, the same heights as the radar's lower levels
 NO_DATA = 255
@@ -69,11 +70,14 @@ def satellite_profile(cf, top=None):
     if top is None:
         top = np.full((ny, nx), np.nan, np.float32)
     band = np.searchsorted(np.array(goes.BAND_BOTTOMS_KM), z, side="right") - 1      # band of each layer
-    vol = cf[band].copy()                                                         # (NZ, ny, nx)
+    vol = np.empty((NZ, ny, nx), cf.dtype)
     ceiling = np.where(np.isfinite(top) & (top > goes.BAND_BOTTOMS_KM[-1]), top, goes.BAND_TOP_KM)
-    vol[(z[:, None, None] - DZ / 2) > ceiling[None]] = 0
-    over = np.isfinite(top)[None] & ((z[:, None, None] - DZ / 2) > (top + TOP_MARGIN_KM)[None])
-    vol[over & np.isfinite(vol)] = 0
+    known, above = np.isfinite(top), top + TOP_MARGIN_KM
+    for k in range(NZ):                          # a layer at a time, to need less memory
+        layer, bottom = vol[k], z[k] - DZ / 2
+        layer[:] = cf[band[k]]
+        layer[bottom > ceiling] = 0
+        layer[known & (bottom > above) & np.isfinite(layer)] = 0
     return vol
 
 
@@ -131,7 +135,9 @@ def build(cf, top, reports, grid: goes.Grid, radar=None):
     """(cloud percent uint8 with NO_DATA, dBZ uint8, airports used), each (NZ, ny, nx)."""
     vol = satellite_profile(cf, top)
     n = apply_metars(vol, reports or [], grid)
-    cloud = np.where(np.isfinite(vol), np.rint(np.clip(vol, 0, 1) * 100), NO_DATA).astype(np.uint8)
+    cloud = np.empty(vol.shape, np.uint8)
+    for k, v in enumerate(vol):
+        cloud[k] = np.where(np.isfinite(v), np.rint(np.clip(v, 0, 1) * 100), NO_DATA)
     dbz = radar if radar is not None else np.zeros_like(cloud)
     if dbz.shape != cloud.shape:
         raise ValueError("radar grid doesn't match")
@@ -145,7 +151,7 @@ def pack(cloud, dbz, grid: goes.Grid, meta, j0=0, i0=0):
             "z0": Z0, "dz": DZ, "planes": ["cloud", "dbz"], "no_data": NO_DATA, "max_dbz": int(dbz.max()) if dbz.size else 0}
     head.update(meta)
     h = json.dumps(head, separators=(",", ":")).encode()
-    return struct.pack("<I", len(h)) + h + np.ascontiguousarray(cloud).tobytes() + np.ascontiguousarray(dbz).tobytes()
+    return b"".join((struct.pack("<I", len(h)), h, np.ascontiguousarray(cloud), np.ascontiguousarray(dbz)))
 
 
 def unpack(body):
@@ -192,20 +198,30 @@ def frame_id(t):
 
 
 class Frame:
-    """One picture in the loop: its national answer, and what motion.py needs from it (worked out when first asked for,
-    and let go once the picture is older than FIELDS_S, so eight hours of pictures stay small)."""
+    """One picture in the loop: its national answer, and what motion.py needs from it (worked out when first asked for).
+    Both are let go once the picture is older than FIELDS_S, so eight hours of pictures stay small; the answer only if
+    `load` can read it back from object storage."""
 
-    def __init__(self, volume: Volume = None, us: bytes = None):
-        self._fields = None
+    def __init__(self, volume: Volume = None, us: bytes = None, load=None):
+        self._fields, self._load = None, load
+        self.stored = volume is None and load is not None       # it came from object storage
         if volume is None:                  # from a saved answer: only the header is read now
-            body = gzip.decompress(us)
+            z = zlib.decompressobj(31)
+            body = z.decompress(us, 4096)
             n = struct.unpack("<I", body[:4])[0]
+            if len(body) < 4 + n:
+                body += z.decompress(z.unconsumed_tail, 4 + n - len(body))
             head = json.loads(body[4:4 + n])
             self.time = datetime.fromisoformat(head["time"].replace("Z", "+00:00"))
-            self.us, self.radar = us, head.get("radar_time") is not None
+            self._us, self.radar = us, head.get("radar_time") is not None
         else:
-            self.time, self.us, self.radar = volume.time, volume.us, volume.meta.get("radar_time") is not None
+            self.time, self._us, self.radar = volume.time, volume.us, volume.meta.get("radar_time") is not None
             self._fields = motion.fields(volume.cloud, volume.dbz, Z0, DZ)
+
+    @property
+    def us(self):
+        us = self._us
+        return us if us is not None else self._load()
 
     @property
     def fields(self):
@@ -214,8 +230,11 @@ class Frame:
             self._fields = motion.fields(cloud, dbz, Z0, DZ)
         return self._fields
 
-    def forget_fields(self):
+    def forget(self, saved):
+        """saved: the national answer is in object storage by now."""
         self._fields = None
+        if saved and self._load is not None:
+            self._us = None
 
 
 class Cloud3D:
@@ -259,18 +278,30 @@ class Cloud3D:
 
     # ---- the loop
 
+    def _loader(self, t):
+        """How to read a past picture's answer back from object storage, or None without one."""
+        key = f"{STORE_PREFIX}{frame_id(t)}.bin.gz"
+        return (lambda: self.store.get(key)) if self.store is not None else None
+
+    def _forget_old(self):
+        """With the frames lock held: pictures older than FIELDS_S keep only what the list needs."""
+        old = time.time() - FIELDS_S
+        for k, f in self.frames.items():
+            if f.time.timestamp() < old:
+                f.forget(saved=f.stored or (self.pub is not None and self.pub.saved(k)))
+
     def add(self, volume: Volume):
         """Keeps a picture for the loop (replacing one of the same satellite time, which a newer radar scan rebuilds) and
         updates the motion if it's the newest."""
-        f = Frame(volume)
+        f = Frame(volume, load=self._loader(volume.time))
         with self._frames_lock:
             key = frame_id(f.time)
+            if self.pub:
+                self.pub.frame(key, volume.us)
             self.frames[key] = f
             self.frames = OrderedDict(sorted(self.frames.items(), key=lambda kv: kv[1].time))
             cutoff = time.time() - HISTORY_S
-            for v in self.frames.values():
-                if v.time.timestamp() < time.time() - FIELDS_S:
-                    v.forget_fields()
+            self._forget_old()
             for k in [k for k, v in self.frames.items() if v.time.timestamp() < cutoff]:
                 del self.frames[k]
                 if self.pub:
@@ -279,9 +310,8 @@ class Cloud3D:
             if newest is f:
                 self._update_motion()
             if self.pub:
-                self.pub.frame(key, f.us)
                 if newest is f:
-                    self.pub.clouds(f.us)
+                    self.pub.clouds(volume.us)
                 self.pub.frames(self._doc())
 
     def _update_motion(self):
@@ -293,7 +323,12 @@ class Cloud3D:
         if not older:
             return
         old = min(older, key=lambda f: abs((new.time - f.time).total_seconds() - 15 * 60))
-        self.motion.update(old.fields, new.fields, (new.time - old.time).total_seconds() / 60, new.time)
+        try:
+            before, after = old.fields, new.fields
+        except Exception as e:                          # after a long gap they're in object storage, and that didn't answer
+            logging.info("cloud3d: motion: %s", type(e).__name__)
+            return
+        self.motion.update(before, after, (new.time - old.time).total_seconds() / 60, new.time)
 
     def frames_doc(self):
         """The loop's contents for /v2/clouds/us/frames. Asking counts as watching, like current()."""
@@ -313,7 +348,11 @@ class Cloud3D:
     def frame(self, key):
         """A past picture's national answer (gzipped), or None if it isn't in the loop."""
         f = self.frames.get(key)
-        return f.us if f is not None else None
+        try:
+            return f.us if f is not None else None
+        except Exception as e:                          # it's in object storage, and that didn't answer
+            logging.info("cloud3d: saved picture %s: %s", key, type(e).__name__)
+            return None
 
     def _past(self, when):
         """Builds the picture of a past satellite time from the archives. The airport reports are today's."""
@@ -342,13 +381,17 @@ class Cloud3D:
             except Exception as e:
                 logging.info("cloud3d: past radar: %s: %s", type(e).__name__, e)
         reports = self.clouds.reports if self.clouds is not None else []
-        cf = goes.bands(ccl, self.grid)
-        top = goes.tops(acha, self.grid) if acha else None
-        cloud, dbz, n = build(cf, top, reports, self.grid, radar)
-        meta = {"time": _iso(min(f.time for f in ccl)), "satellites": [_iso(f.time) for f in ccl],
-                "radar_time": radar_time and _iso(radar_time), "airports": n, "metars_loaded": getattr(self.clouds, "loaded", None),
-                "attribution": ATTRIBUTION, "past": True}
-        return Volume(cloud, dbz, self.grid, meta)
+        return self._build(ccl, acha, reports, radar, radar_time, {"past": True})
+
+    def _build(self, ccl, acha, reports, radar, radar_time, more=None):
+        with BUILD:
+            cf = goes.bands(ccl, self.grid)
+            top = goes.tops(acha, self.grid) if acha else None
+            cloud, dbz, n = build(cf, top, reports, self.grid, radar)
+            meta = {"time": _iso(min(f.time for f in ccl)), "satellites": [_iso(f.time) for f in ccl],
+                    "radar_time": radar_time and _iso(radar_time), "airports": n, "metars_loaded": getattr(self.clouds, "loaded", None),
+                    "attribution": ATTRIBUTION, **(more or {})}
+            return Volume(cloud, dbz, self.grid, meta)
 
     def missing(self, now=None):
         """GOES-East scan times in the loop's window that no kept picture is near, newest first."""
@@ -376,12 +419,14 @@ class Cloud3D:
                 break
             try:
                 v = self._past(when)
-                f = Frame(v)
-                with self._frames_lock:
-                    self.frames[frame_id(f.time)] = f
-                    self.frames = OrderedDict(sorted(self.frames.items(), key=lambda kv: kv[1].time))
+                with BUILD:
+                    f = Frame(v, load=self._loader(v.time))
                 if self.pub:
                     self.pub.frame(frame_id(f.time), f.us)
+                with self._frames_lock:
+                    self._forget_old()
+                    self.frames[frame_id(f.time)] = f
+                    self.frames = OrderedDict(sorted(self.frames.items(), key=lambda kv: kv[1].time))
                 done += 1
             except Exception as e:
                 logging.info("cloud3d: past picture %s: %s: %s", when.strftime("%H:%M"), type(e).__name__, e)
@@ -410,9 +455,10 @@ class Cloud3D:
                 if t.timestamp() < cutoff - 600:
                     self.store.delete(key)
                 elif k not in self.frames:
-                    f = Frame(us=self.store.get(key))
+                    f = Frame(us=self.store.get(key), load=lambda key=key: self.store.get(key))
                     with self._frames_lock:
                         self.frames[k] = f
+                        self._forget_old()
                         self.frames = OrderedDict(sorted(self.frames.items(), key=lambda kv: kv[1].time))
                     n += 1
             except Exception as e:
@@ -480,14 +526,10 @@ class Cloud3D:
         v = self.volume
         if v and self._keys == before and v.meta.get("radar_time") == (radar_time and _iso(radar_time)) and v.meta.get("metars_loaded") == getattr(self.clouds, "loaded", None):
             return False
-        cf = goes.bands(ccl, self.grid)
-        top = goes.tops(acha, self.grid) if acha else None
-        cloud, dbz, n = build(cf, top, reports, self.grid, radar)
-        meta = {"time": _iso(min(f.time for f in ccl)), "satellites": [_iso(f.time) for f in ccl],
-                "radar_time": radar_time and _iso(radar_time), "airports": n, "metars_loaded": getattr(self.clouds, "loaded", None),
-                "attribution": ATTRIBUTION}
-        self.volume = Volume(cloud, dbz, self.grid, meta)
-        self.add(self.volume)
+        self.volume = self._build(ccl, acha, reports, radar, radar_time)
+        del radar
+        with BUILD:
+            self.add(self.volume)
         return True
 
     def run(self):

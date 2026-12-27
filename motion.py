@@ -29,13 +29,13 @@ def fields(cloud, dbz, z0, dz, no_data=255):
     """(3, ny, nx) uint8 weather amounts (0-255) per height range from a picture's two planes, each (nz, ny, nx)."""
     nz = cloud.shape[0]
     z = z0 + dz * np.arange(nz)
-    c = np.where(cloud > 100, 0, cloud).astype(np.float32) / 100            # no satellite data counts as clear
     out = np.zeros((len(LAYERS_KM),) + cloud.shape[1:], np.uint8)
     for n, (lo, hi) in enumerate(LAYERS_KM):
         k = (z >= lo) & (z < hi)
         if not k.any():
             continue
-        amount = c[k].mean(axis=0)
+        c = cloud[k]
+        amount = (np.where(c > 100, 0, c).astype(np.float32) / 100).mean(axis=0)    # no satellite data counts as clear
         rain = np.clip((dbz[k].max(axis=0).astype(np.float32) - 10) / 40, 0, 1)
         out[n] = np.rint(np.maximum(amount, rain) * 255)
     return out

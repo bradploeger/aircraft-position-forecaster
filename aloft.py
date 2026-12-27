@@ -24,6 +24,8 @@ from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
+from memory import BUILD
+
 try:
     import eccodes
 except Exception:           # not installed, or its library is missing
@@ -81,6 +83,11 @@ def wanted(idx_text):
 
 def decode(msg):
     """A GFS 0.25 degree GRIB2 field cropped to the lower 48: (ny, nx) float, north row first."""
+    with BUILD:
+        return _decode(msg)
+
+
+def _decode(msg):
     h = eccodes.codes_new_from_message(msg)
     try:
         ni, nj = eccodes.codes_get(h, "Ni"), eccodes.codes_get(h, "Nj")
@@ -91,7 +98,7 @@ def decode(msg):
     step = 360 / ni
     j0, j1 = int(round((lat0 - NORTH) / step)), int(round((lat0 - SOUTH) / step))      # rows run north to south
     i0, i1 = int(round(((WEST % 360) - lon0) / step)), int(round(((EAST % 360) - lon0) / step))
-    return d[j0:j1 + 1, i0:i1 + 1]
+    return d[j0:j1 + 1, i0:i1 + 1].copy()        # not a view, which would keep the whole world's 8 MB
 
 
 def pack(fields, valid, run):

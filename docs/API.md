@@ -341,10 +341,44 @@ This made-up example leaves out most of the levels:
 | `echo_top_ft_msl` | The highest echo of 18 dBZ or more, or `null` |
 | `aloft.levels` | Wind and temperature at seven pressure levels, without the ones under the ground. `time` is the hour the model gives them for |
 | `forecast.hours` | **A forecast**, unlike everything above, which is about now: every 3 hours for 48 hours, from NOAA's GFS model run `run`. In the first 3 hours, `cover_pct` leans on the clouds there are now, carried along their measured motion. `t` is in seconds since 1970. `precip` and `precip_in` (inches of water) cover the 3 hours up to `t`. The model's cells are about 25 km across, so it says when showers are likely around, not when one hits |
+| `category` | The same values again, grouped by kind and given in every unit. See [Every unit](#every-unit) |
 | `missing`, `loading` | The parts left out because there's no data, and the parts still on their way (`surface` can have visibility before the rest): ask again in a few seconds |
 
 Heights ending in `_msl` are feet above sea level; `_agl` is feet above the ground at the point. A field is left out when it isn't known.
 Outside the lower 48 it's a `404`; before any product has arrived, a `503`.
+
+### Every unit
+
+`category` holds the report's values grouped by what they are, then where, with each one in every unit the
+[weather page](https://arkturis.com/weather/) offers. It says the same as the fields above, which aren't going away. Values made up here:
+
+```json
+"category": {
+  "temp": {
+    "surface": { "F": 72, "C": 22.2, "K": 295.37, "meV": 25.45 },
+    "alt": [ { "ft_msl": 2500, "ft_agl": 2400, "F": 41.0, "C": 5.0, "K": 278.15, "meV": 23.97 } ],
+    "forecast": [ { "t": 1798405200, "F": 66, "C": 18.9, "K": 292.04, "meV": 25.17 } ]
+  },
+  "wind": {
+    "surface": { "dir": 204, "kt": 5, "mph": 5.8, "kph": 9.3, "bft": 2 },
+    "alt": [ { "ft_msl": 2500, "ft_agl": 2400, "dir": 186, "kt": 19, "mph": 21.9, "kph": 35.2, "bft": 5 } ]
+  }
+}
+```
+
+`surface` is at the ground, `alt` goes up from there, and `forecast` goes forward in time (`t`). A part is left out when it isn't known.
+
+| Category | Parts | Values |
+|---|---|---|
+| `temp` | `surface`, `alt`, `forecast` | `F`, `C`, `K`, and `meV`: the temperature as an energy, kT, in milli-electronvolts |
+| `feels_like`, `dew_point` | `surface` | The same units |
+| `humidity` | `surface` | `pct` |
+| `wind` | `surface`, `alt`, `forecast` | `kt`, `mph`, `kph` (km/h), `bft` (Beaufort force, 0 to 12), and `dir`. `forecast` has a `gust` in the same units |
+| `pressure` | `sea_level`, `alt` | `mb`, `inHg`, `kPa`, `bar`, `inWC` (inches of water) |
+| `visibility` | `surface` | `mi`, `km`, `nmi`. `or_more` is true at 10 miles, which means 10 or more |
+| `cloud` | `surface`, `alt`, `forecast` | `pct` of the sky. Each layer in `alt` has its `cover` and its base and top (`base_agl`, `top_msl` and so on) in `ft` and `m` |
+| `precip` | `surface`, `alt`, `forecast` | `kind` and `dbz` now, `dbz` at each height, and `kind`, `in` and `mm` in the 3 hours up to `t` |
+| `height` | `ground_msl`, `ceiling_agl`, `pressure_altitude`, `density_altitude`, `density_altitude_dry` | `ft`, `m`. No `ceiling_agl` means no ceiling, or that it isn't known |
 
 `tools/score_point.py` checks the report against measurements that didn't go into it.
 

@@ -13,6 +13,7 @@ Nothing is downloaded for a request. The newest pictures this server already has
   forecast   forecast.py: the next two days at the ground, every 3 hours, from the GFS model. The rest is all now
 
 Everything here is an estimate between places that were measured, and can be wrong: every answer says so in "notice".
+"category" repeats the values in every unit, by category and height (units.py).
 A part that isn't ready is left out and named in "missing" (and in "loading" when it's on its way), so the rest still
 answers. Heights are in feet, both above sea level ("_msl") and above the ground at the point ("_agl"). Winds are where
 the wind comes from, in degrees true, and knots.
@@ -25,7 +26,7 @@ import gzip, json, math, struct, time
 
 import numpy as np
 
-import maps
+import maps, units
 
 KM_FT = 3280.84
 STATION_MAX_NM = maps.GAP_KM / 1.852    # the nearest station's report is used out to here, as in the visibility map
@@ -371,4 +372,5 @@ def report(lat, lon, clouds=None, surface_maps=None, cloud3d=None, storms=None, 
            **{k: v for k, v in parts.items() if v is not None}, "missing": [k for k, v in parts.items() if v is None], "loading": loading,
            "attribution": "NOAA/NWS (METARs, MRMS radar, GOES-East/West, GFS)."}
     doc["summary"] = summary(doc)
+    doc["category"] = units.categories(doc)
     return doc

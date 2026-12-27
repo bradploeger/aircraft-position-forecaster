@@ -287,6 +287,10 @@ components:
         radar: {type: object, description: The strongest echo at each height above the point}
         aloft: {type: object, description: Wind and temperature at seven levels}
         forecast: {type: object, description: "The next 48 hours at the ground, every 3 hours, from the GFS model"}
+        category:
+          type: object
+          description: "The same values by category (temp, wind, pressure, ...), each in every unit. The parts are surface, alt (heights going up) and forecast (times). See Every unit in the API guide."
+          additionalProperties: {type: object}
         missing: {type: array, items: {type: string, enum: [surface, sky, radar, aloft, forecast]}}
         loading: {type: array, items: {type: string, enum: [surface, sky, radar, aloft, forecast]}}
         attribution: {type: string}

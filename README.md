@@ -110,8 +110,8 @@ projection:
   never goes over quota.
 - One query of the quota is kept spare, and the last of the rest goes out at 23:59:55 UTC, 5 s before the count
   resets: with 1,000 a day, that's number 999.
-- If so many are left that they only just fit in 20 s apart, they go out even with nobody looking, so none are
-  wasted. With 1,000 a day and nobody looking all day, that starts about 18:27 UTC. A quota above 4,320 can't be
+- If so many are left that they only just fit in 22 s apart (20 s, plus slack for slow moments), they go out even with nobody looking, so none are
+  wasted. With 1,000 a day and nobody looking all day, that starts about 17:54 UTC. A quota above 4,320 can't be
   used up 20 s apart, so with one the forecaster polls every 20 s all day.
 
 With 1,000 a day: about every 67 s through the Eastern afternoon, every 90 s at 11 pm, every 171 s at

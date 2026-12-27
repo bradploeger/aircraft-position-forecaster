@@ -76,10 +76,22 @@ class Quota(unittest.TestCase):
                 self.fc = self.forecaster()
                 self.fc.use_box, self.fc.demand_path = box, NOBODY
                 self.run_until(MIDNIGHT + 86400)
-                self.assertAlmostEqual(self.sent[0], LAST - 998 * 20, delta=0.01)
+                self.assertAlmostEqual(self.sent[0], LAST - 998 * af.PLAN_GAP_S, delta=0.01)
                 self.assertEqual(len(self.sent), 999)
                 self.assertAlmostEqual(self.sent[-1], LAST, delta=0.01)
                 self.check_gaps()
+
+    def test_a_slow_loop_still_uses_them_all(self):
+        self.fc.demand_path = NOBODY
+        step = self.fc.step
+        def slow():                                         # the loop's other work, as measured on the server
+            self.t += 0.7
+            step()
+        self.fc.step = slow
+        self.run_until(MIDNIGHT + 86400)
+        self.assertEqual(len(self.sent), 999)
+        self.assertAlmostEqual(self.sent[-1], LAST, delta=1)
+        self.check_gaps()
 
     def test_started_late_the_20_seconds_win(self):
         self.t = MIDNIGHT + 86400 - 3600

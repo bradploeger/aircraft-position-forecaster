@@ -20,7 +20,7 @@ ADS-B position forecaster for the lower 48 (adsb.lol v2 API + optional FAA SWIM)
   however stale its traffic is. Among the rest, picks the circle whose refresh removes the
   most forecast uncertainty, weighted by how much it is being viewed.
 - Spreads a daily query budget (adsb.lol's quota, 500 by default) across the UTC day, less one spare, with
-  the last request at 23:59:55 UTC. If so many are left that they only just fit in 20 s apart, they go out
+  the last request at 23:59:55 UTC. If so many are left that they only just fit in 22 s apart, they go out
   even with nobody looking, so none go to waste.
 - Dead-reckons each aircraft with ground speed + track (wind included), decaying turn
   rate, acceleration, and vertical rate capped at the selected/assigned altitude.
@@ -130,6 +130,8 @@ STATE_VERSION = 2
 USER_AGENT = "adsb-forecaster/1.1 (personal, non-commercial)"
 MIN_GAP_S = 20.0               # never two adsb.lol requests closer together than this, of any kind: retries,
                                # other keys and restarts included. No option goes below it.
+PLAN_GAP_S = 22.0              # ... but expect this much when judging whether today's requests still fit: the loop's
+                               # other work makes the real gap about 20.7 s, and restarts cost some too
 START_INTERVAL_S = 20.0        # initial time between circle queries; tuned automatically afterwards
 MIN_INTERVAL_S = MIN_GAP_S     # circles never faster than this (--min-interval can only raise it)
 MAX_INTERVAL_S = 60.0
@@ -1007,9 +1009,9 @@ class QueryBudget:
         return max(0, self.usable - self.used)
 
     def must_send_at(self, now) -> float:
-        """The latest the next request can go out for all of today's to fit in, MIN_GAP_S apart. inf if none are left."""
+        """The latest the next request can go out for all of today's to fit in, PLAN_GAP_S apart. inf if none are left."""
         left = self.left(now) if self.limit > 0 else 0
-        return self.last_send(now) - MIN_GAP_S * (left - 1) if left else math.inf
+        return self.last_send(now) - PLAN_GAP_S * (left - 1) if left else math.inf
 
     def must_send(self, now) -> bool:
         """Waiting any longer would leave some of today's quota unused."""

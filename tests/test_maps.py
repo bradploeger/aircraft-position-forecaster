@@ -21,7 +21,7 @@ def csv_text(rows, now):
 
 
 def obs(lat, lon, tc, el=100.0, dc=0.0, wd=180.0, wk=10.0, al=30.0):
-    return {"lat": lat, "lon": lon, "temp_c": tc, "dew_c": dc, "wind_dir": wd, "wind_kt": wk, "altim_inhg": al, "elev_m": el}
+    return {"lat": lat, "lon": lon, "temp_c": tc, "dew_c": dc, "wind_dir": wd, "wind_kt": wk, "altim_inhg": al, "elev_m": el, "vis_mi": 10.0}
 
 
 def decode(b):

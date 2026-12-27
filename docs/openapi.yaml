@@ -125,6 +125,20 @@ paths:
       responses:
         "200": { description: Same format as the area endpoint, content: { application/octet-stream: { schema: { type: string, format: binary } } } }
         "503": { description: Radar unavailable or still loading }
+  /v2/weather/{lat}/{lon}:
+    get:
+      operationId: getWeather
+      summary: The weather at a point, estimated from every MSCLO product
+      description: Extrapolated by a model from nearby data, so it may be incorrect. Show the notice wherever people see the report. Fields are described in the API guide.
+      parameters:
+        - {$ref: '#/components/parameters/lat'}
+        - {$ref: '#/components/parameters/lon'}
+      responses:
+        '200': {description: The report, content: {application/json: {schema: {$ref: '#/components/schemas/Weather'}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '429': {description: Over the rate limit. The body is HTML.}
+        '503': {$ref: '#/components/responses/Error'}
   /v2/clouds/us:
     get:
       operationId: getClouds3dUs
@@ -258,6 +272,24 @@ components:
           type: array
           description: '[seconds from now, lat, lon, altitude ft, expected error nm]'
           items: {type: array, minItems: 5, maxItems: 5, items: {type: number}}
+    Weather:
+      type: object
+      required: [lat, lon, elev_ft, now, summary, notice, missing, loading, attribution]
+      properties:
+        lat: {type: number}
+        lon: {type: number}
+        elev_ft: {type: integer, nullable: true}
+        now: {type: integer, format: int64, description: Seconds since 1970}
+        summary: {type: string}
+        notice: {type: string, description: Says that this is an estimate and may be incorrect}
+        surface: {type: object, description: Temperature, wind, pressure, visibility and the rest at the ground}
+        sky: {type: object, description: Cloud layers above the ground, and the ceiling}
+        radar: {type: object, description: The strongest echo at each height above the point}
+        aloft: {type: object, description: Wind and temperature at seven levels}
+        forecast: {type: object, description: "The next 48 hours at the ground, every 3 hours, from the GFS model"}
+        missing: {type: array, items: {type: string, enum: [surface, sky, radar, aloft, forecast]}}
+        loading: {type: array, items: {type: string, enum: [surface, sky, radar, aloft, forecast]}}
+        attribution: {type: string}
     Clouds:
       type: object
       required: [stations, now, attribution]

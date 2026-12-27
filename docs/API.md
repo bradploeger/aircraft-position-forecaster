@@ -81,7 +81,8 @@ All are `GET` and return JSON. A trailing slash is allowed.
 | `/v2/clouds/{lat}/{lon}/{nm}` | Airport cloud reports within `nm` (up to 100) of a point. See [Cloud reports](#cloud-reports) |
 | `/v2/storms/{lat}/{lon}/{nm}` | 3D weather radar around a point. See [3D weather radar](#3d-weather-radar) |
 | `/v2/storms/us` | The same for the whole lower 48, in coarser cells |
-| `/v2/maps/us/{name}` | National surface maps from airport reports, every 30 minutes: `temp`, `temp-elevation` (temperature at the ground's real elevation), `feels-like`, `dew-point`, `humidity` (%), `feel` (categories listed in the header), `hug` (the weather overall, 1 to 13, 13 perfect; words in the header), `pressure` (mb), `wind` (east and north components, kt), and `winds-aloft` (wind and temperature at seven levels from 2,500 to 38,600 ft, from the GFS model every 6 hours; per-plane `offset` and `scale`, see `aloft.py`). Binary: one byte per cell per plane, value = (byte − `offset`) × `scale`, 0 for no data. See `maps.py` |
+| `/v2/weather/{lat}/{lon}` | The weather at a point, read off every product here: surface, clouds, radar at each height and winds aloft. See [Weather at a point](#weather-at-a-point) |
+| `/v2/maps/us/{name}` | National surface maps from airport reports, every 30 minutes: `temp`, `temp-elevation` (temperature at the ground's real elevation), `feels-like`, `dew-point`, `humidity` (%), `feel` (categories listed in the header), `hug` (the weather overall, 1 to 13, 13 perfect; words in the header), `pressure` (mb), `wind` (east and north components, kt), `visibility` (miles, 10 meaning 10 or more: the nearest station's newest report), and `winds-aloft` (wind and temperature at seven levels from 2,500 to 38,600 ft, from the GFS model every 6 hours; per-plane `offset` and `scale`, see `aloft.py`). Binary: one byte per cell per plane, value = (byte − `offset`) × `scale`, 0 for no data. The surface maps are extrapolated from airports and may be incorrect; show their `notice`. See `maps.py` |
 | `/v2/clouds/us` | 3D clouds, rain and snow for the whole lower 48. See [3D clouds](#3d-clouds) |
 | `/v2/clouds/3d/{lat}/{lon}/{nm}` | The same around a point |
 | `/v2/clouds/us/frames` | The last eight hours of national cloud pictures, and how the weather is moving. See [The loop](#the-loop) |
@@ -101,7 +102,7 @@ All are `GET` and return JSON. A trailing slash is allowed.
 | `path=1` | off | Adds each forecast aircraft's [path](#forecast-paths) for up to the next 30 minutes |
 | `lead=SECONDS` | `0` | Moves `forecast` aircraft this far into the future, 0 to 900. `observed` aircraft stay where they were last seen |
 
-Both work on every aircraft endpoint. They do nothing on `/v2/clouds`, `/v2/storms` and `/health`.
+Both work on every aircraft endpoint. They do nothing on `/v2/clouds`, `/v2/storms`, `/v2/weather` and `/health`.
 
 ## Aircraft fields
 
@@ -291,6 +292,59 @@ Cover Layers product, a new scan every 5 minutes, day and night), on a 0.1° gri
 
 - It comes from cloud tops seen from above, so it says which band cloud is in but not where its base is. Airport reports give bases.
 - Cells the satellite can't see well (far west, low sun angles for some cloud types) are 255.
+
+## Weather at a point
+
+`/v2/weather/{lat}/{lon}` reads every MSCLO product at one place and returns JSON: the surface weather, the sky, radar at each height, winds
+aloft, a plain-English `summary`, and a forecast for the next two days. It covers the lower 48 and works when the traffic feed is down.
+
+**It's an estimate.** The conditions are extrapolated by a model from nearby data and may be incorrect. They're not for real-world flight
+planning or safety decisions. Every answer says so in `notice`: show it wherever people see the report.
+
+This made-up example leaves out most of the levels:
+
+```json
+{
+  "lat": 47.6, "lon": -122.3, "elev_ft": 115, "now": 1798399852,
+  "summary": "47 °F, feels like 44. Light rain. Mostly cloudy, ceiling about 3,900 ft. Wind from the southeast at 5 kt. Visibility 6 miles.",
+  "notice": "Estimated conditions, extrapolated by a model from nearby data. May be incorrect. Not for real-world flight planning or safety decisions.",
+  "surface": { "temp_f": 47, "feels_like_f": 44, "dew_point_f": 40, "humidity_pct": 78, "pressure_mb": 1021.0, "altimeter_inhg": 30.15,
+               "wind": { "kt": 5, "dir": 146 }, "feel": "cool", "hug": 9, "hug_word": "decent", "time": "2026-12-27T19:30:29Z",
+               "visibility_mi": 6, "visibility_from": { "id": "KBFI", "nm": 3.3, "t": 1798397580, "wx": "-RA" } },
+  "sky": { "cover_pct": 88, "ceiling_ft_agl": 3900, "ceiling_from": { "id": "KBFI", "nm": 3.3, "t": 1798397580, "layers": [["BKN", 3900]] },
+           "layers": [ { "cover": "BKN", "pct": 88, "base_ft_msl": 4100, "top_ft_msl": 27100, "base_ft_agl": 4000, "top_ft_agl": 27000 } ],
+           "time": "2026-12-27T19:21:18Z" },
+  "radar": { "dbz": 23, "max_dbz": 23, "precip": "light rain", "echo_top_ft_msl": 4900, "time": "2026-12-27T19:28:36Z",
+             "profile": [ { "ft_agl": 1500, "ft_msl": 1600, "dbz": 22 }, { "ft_agl": 3200, "ft_msl": 3300, "dbz": 23 } ] },
+  "aloft": { "levels": [ { "ft_msl": 2500, "ft_agl": 2400, "mb": 925, "kt": 19, "dir": 186, "temp_c": 5 } ],
+             "time": "2026-12-27T21:00:00Z", "run": "2026-12-27T12Z" },
+  "forecast": { "run": "2026-12-27T12Z", "every_h": 3, "attribution": "NOAA/NCEP GFS (NOAA Open Data Dissemination on AWS)",
+                "hours": [ { "t": 1798405200, "temp_f": 45, "wind": { "kt": 8, "dir": 170 }, "gust_kt": 15, "cover_pct": 100,
+                             "precip": "light rain", "precip_in": 0.05 } ] },
+  "missing": [], "loading": [], "attribution": "NOAA/NWS (METARs, MRMS radar, GOES-East/West, GFS)."
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `lat`, `lon` | The point, rounded to 0.1° |
+| `elev_ft` | The ground's average height over that 0.1° cell. On a mountainside it can be well off the exact spot's |
+| `surface` | From the [national maps](#endpoints), at `elev_ft`. `wind.dir` is where the wind comes from, in degrees true; left out when it's calm |
+| `visibility_mi`, `visibility_from` | The nearest station's newest report, within 86 nm: `10` means 10 or more. `t` is when it reported, `wx` its weather codes |
+| `sky.layers` | Cloud above the ground, bottom to top, from the [3D clouds](#3d-clouds): `FEW`, `SCT`, `BKN` or `OVC`, the percent of the sky covered, base and top. Heights are coarse (about 1,600 ft) |
+| `ceiling_ft_agl` | The lowest `BKN` or `OVC` cloud, from the nearest station within 30 nm (`ceiling_from`, with its own `layers` in feet above it), or from `layers` when there's none. `null` means no ceiling. It can differ from `layers`, and is the better of the two near the ground |
+| `radar.profile` | The strongest echo at each height above the ground within the 0.1° cell, up to 62,300 ft. `0` means no echo **or no radar coverage**: far from a radar the lowest heights are often empty |
+| `radar.dbz`, `max_dbz` | The strongest echo in the lowest 5,000 ft, and at any height |
+| `radar.precip` | `none`, `aloft` (it isn't reaching the ground), or `light`, `moderate` or `heavy` with `rain`, `snow` or `rain or snow`, judged by the surface temperature |
+| `echo_top_ft_msl` | The highest echo of 18 dBZ or more, or `null` |
+| `aloft.levels` | Wind and temperature at seven pressure levels, without the ones under the ground. `time` is the hour the model gives them for |
+| `forecast.hours` | **A forecast**, unlike everything above, which is about now: every 3 hours for 48 hours, straight from NOAA's GFS model run `run`. `t` is in seconds since 1970. `precip` and `precip_in` (inches of water) cover the 3 hours up to `t`. The model's cells are about 25 km across, so it says when showers are likely around, not when one hits |
+| `missing`, `loading` | The parts left out because there's no data, and the parts still on their way (`surface` can have visibility before the rest): ask again in a few seconds |
+
+Heights ending in `_msl` are feet above sea level; `_agl` is feet above the ground at the point. A field is left out when it isn't known.
+Outside the lower 48 it's a `404`; before any product has arrived, a `503`.
+
+`tools/score_point.py` checks the report against measurements that didn't go into it.
 
 ## 3D weather radar
 

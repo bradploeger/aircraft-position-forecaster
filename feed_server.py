@@ -46,7 +46,7 @@ Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
                                         every 6 hours: wind and temperature at seven levels, see aloft.py).
                                         503 until the first maps are built
   /v2/weather/{lat}/{lon}               the weather at a point, read off every product above: surface, sky, radar at each
-                                        height, winds aloft, and a sentence or two. JSON; see point.py
+                                        height, winds aloft, a sentence or two, and the next two days. JSON; see point.py
   /health                               feed age and counts (for monitoring)
   /status                               status page for the forecaster and MSCLO (HTML, see status.py), with a plain count
                                         of requests per type per hour (no other detail, kept in requests.json); /v2/status
@@ -405,6 +405,7 @@ class Handler(BaseHTTPRequestHandler):
     cloud3d = None
     maps = None
     aloft = None
+    forecast = None
     publisher = None
     watch: status.ProductWatch = None
     status_path = None                      # status.json written by adsb_forecaster.py
@@ -534,10 +535,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"msg": "bad coordinates"})
             # Rounded like every other location, and not counted as demand
             import point
-            doc = point.report(round_coord(lat), round_coord(lon), self.clouds, self.maps, self.cloud3d, self.storms, self.aloft)
+            doc = point.report(round_coord(lat), round_coord(lon), self.clouds, self.maps, self.cloud3d, self.storms, self.aloft, self.forecast)
             if doc is None:
                 return self._send(404, {"msg": "outside the lower 48"})
-            if len(doc["missing"]) == 4:
+            if len(doc["missing"]) == 5:
                 return self._send(503, {"msg": "no weather yet", "loading": bool(doc["loading"])}, max_age=0)
             return self._send(200, doc, max_age=5 if doc["loading"] else 60)
         if kind == "maps":
@@ -728,6 +729,7 @@ def main():
     ap.add_argument("--no-sat", dest="sat", action="store_false", help="don't add GOES satellite cloud cover to cloud reports")
     ap.add_argument("--no-storms", dest="storms", action="store_false", help="don't serve 3D weather radar")
     ap.add_argument("--no-cloud3d", dest="cloud3d", action="store_false", help="don't serve 3D clouds (/v2/clouds/us)")
+    ap.add_argument("--no-forecast", dest="forecast", action="store_false", help="don't add the two-day forecast to /v2/weather (about 340 MB of downloads a day)")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     Handler.feed = Feed(args.feed)
@@ -756,6 +758,9 @@ def main():
         Handler.maps = Maps(Handler.clouds, publisher=pub).start()
     from aloft import Aloft
     Handler.aloft = Aloft(publisher=pub).start()
+    if args.forecast:
+        from forecast import Forecast
+        Handler.forecast = Forecast().start()
     if args.storms and Storms:
         Handler.storms = Storms(publisher=pub).start()
     elif args.storms:

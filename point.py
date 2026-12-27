@@ -10,6 +10,7 @@ Nothing is downloaded for a request. The newest pictures this server already has
              the nearest station's when there's one close by
   radar      storms.py: the strongest echo at each height straight up from the point
   aloft      aloft.py: wind and temperature at seven heights, from the GFS model
+  forecast   forecast.py: the next two days at the ground, every 3 hours, from the GFS model. The rest is all now
 
 Everything here is an estimate between places that were measured, and can be wrong: every answer says so in "notice".
 A part that isn't ready is left out and named in "missing" (and in "loading" when it's on its way), so the rest still
@@ -215,6 +216,10 @@ def sky(lat, lon, vol, ground, clouds=None):
     return out
 
 
+def precip_kind(temp_f):
+    return "rain" if temp_f is None or temp_f > 37 else "snow" if temp_f < 32 else "rain or snow"
+
+
 def radar(lat, lon, scan, ground, temp_f=None):
     """The strongest echo at each height within the 0.1 degree cell the point was rounded to."""
     from storms import LEVELS
@@ -237,8 +242,7 @@ def radar(lat, lon, scan, ground, temp_f=None):
     out = {"dbz": low, "max_dbz": max(p["dbz"] for p in profile), "precip": "none",
            "echo_top_ft_msl": top[-1]["ft_msl"] if top else None, "profile": profile, "time": scan.time.strftime("%Y-%m-%dT%H:%M:%SZ")}
     if low >= PRECIP_DBZ:
-        kind = "rain" if temp_f is None or temp_f > 37 else "snow" if temp_f < 32 else "rain or snow"
-        out["precip"] = ("light " if low < 30 else "moderate " if low < 40 else "heavy ") + kind
+        out["precip"] = ("light " if low < 30 else "moderate " if low < 40 else "heavy ") + precip_kind(temp_f)
     elif out["max_dbz"] >= PRECIP_DBZ:
         out["precip"] = "aloft"
     return out
@@ -282,7 +286,7 @@ def summary(doc):
     return ". ".join(out) + "." if out else ""
 
 
-def report(lat, lon, clouds=None, surface_maps=None, cloud3d=None, storms=None, aloft=None, now=None):
+def report(lat, lon, clouds=None, surface_maps=None, cloud3d=None, storms=None, aloft=None, forecast=None, now=None):
     """The report for an already rounded point, or None outside the lower 48's grid."""
     now = time.time() if now is None else now
     g = maps.FINE
@@ -296,6 +300,7 @@ def report(lat, lon, clouds=None, surface_maps=None, cloud3d=None, storms=None, 
     parts["sky"] = sky(lat, lon, vol, ground, clouds) if vol is not None else None
     parts["radar"] = radar(lat, lon, scan, ground, (parts["surface"] or {}).get("temp_f")) if scan is not None else None
     parts["aloft"] = winds(lat, lon, aloft.gz, ground) if aloft is not None and aloft.gz is not None else None
+    parts["forecast"] = forecast.at(lat, lon, ground, now) if forecast is not None and forecast.steps else None
     if surface_maps is not None and not surface_maps.gz:
         loading.append("surface")
     if cloud3d is not None and vol is None and not cloud3d.error:
@@ -304,6 +309,8 @@ def report(lat, lon, clouds=None, surface_maps=None, cloud3d=None, storms=None, 
         loading.append("radar")
     if aloft is not None and aloft.gz is None:
         loading.append("aloft")
+    if forecast is not None and not forecast.steps:
+        loading.append("forecast")
     doc = {"lat": lat, "lon": lon, "elev_ft": ground, "now": int(now), "summary": "", "notice": maps.NOTICE,
            **{k: v for k, v in parts.items() if v is not None}, "missing": [k for k, v in parts.items() if v is None], "loading": loading,
            "attribution": "NOAA/NWS (METARs, MRMS radar, GOES-East/West, GFS)."}

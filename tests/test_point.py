@@ -120,7 +120,7 @@ def test_report_says_what_is_missing_and_that_it_may_be_wrong():
     c = Reports([station("KAAA", LAT, LON, 0.5, now)])
     st = NS(current=lambda: None, error=False)
     d = point.report(LAT, LON, c, storms=st, cloud3d=NS(current=lambda: None, error=True), now=now)
-    assert d["missing"] == ["sky", "radar", "aloft"] and d["loading"] == ["radar"]
+    assert d["missing"] == ["sky", "radar", "aloft", "forecast"] and d["loading"] == ["radar"]
     assert "extrapolated" in d["notice"] and "May be incorrect" in d["notice"]
     assert d["summary"] == "Visibility 0.5 miles."
     assert point.report(60.0, LON, c) is None
@@ -129,9 +129,9 @@ def test_report_says_what_is_missing_and_that_it_may_be_wrong():
 @pytest.fixture
 def server(tmp_path):
     h = feed_server.Handler
-    saved = {k: getattr(h, k) for k in ("feed", "clouds", "maps", "cloud3d", "storms", "aloft", "counter")}
+    saved = {k: getattr(h, k) for k in ("feed", "clouds", "maps", "cloud3d", "storms", "aloft", "forecast", "counter")}
     h.feed = feed_server.Feed(str(tmp_path / "feed.npz"))
-    h.cloud3d = h.storms = h.maps = h.aloft = h.clouds = h.counter = None
+    h.cloud3d = h.storms = h.maps = h.aloft = h.forecast = h.clouds = h.counter = None
     srv = ThreadingHTTPServer(("127.0.0.1", 0), h)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield h, f"http://127.0.0.1:{srv.server_address[1]}"

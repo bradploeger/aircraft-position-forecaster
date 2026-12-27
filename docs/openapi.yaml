@@ -286,8 +286,9 @@ components:
         sky: {type: object, description: Cloud layers above the ground, and the ceiling}
         radar: {type: object, description: The strongest echo at each height above the point}
         aloft: {type: object, description: Wind and temperature at seven levels}
-        missing: {type: array, items: {type: string, enum: [surface, sky, radar, aloft]}}
-        loading: {type: array, items: {type: string, enum: [surface, sky, radar, aloft]}}
+        forecast: {type: object, description: "The next 48 hours at the ground, every 3 hours, from the GFS model"}
+        missing: {type: array, items: {type: string, enum: [surface, sky, radar, aloft, forecast]}}
+        loading: {type: array, items: {type: string, enum: [surface, sky, radar, aloft, forecast]}}
         attribution: {type: string}
     Clouds:
       type: object

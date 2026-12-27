@@ -296,7 +296,7 @@ Cover Layers product, a new scan every 5 minutes, day and night), on a 0.1° gri
 ## Weather at a point
 
 `/v2/weather/{lat}/{lon}` reads every MSCLO product at one place and returns JSON: the surface weather, the sky, radar at each height, winds
-aloft, and a plain-English `summary`. It covers the lower 48 and works when the traffic feed is down.
+aloft, a plain-English `summary`, and a forecast for the next two days. It covers the lower 48 and works when the traffic feed is down.
 
 **It's an estimate.** The conditions are extrapolated by a model from nearby data and may be incorrect. They're not for real-world flight
 planning or safety decisions. Every answer says so in `notice`: show it wherever people see the report.
@@ -318,6 +318,9 @@ This made-up example leaves out most of the levels:
              "profile": [ { "ft_agl": 1500, "ft_msl": 1600, "dbz": 22 }, { "ft_agl": 3200, "ft_msl": 3300, "dbz": 23 } ] },
   "aloft": { "levels": [ { "ft_msl": 2500, "ft_agl": 2400, "mb": 925, "kt": 19, "dir": 186, "temp_c": 5 } ],
              "time": "2026-12-27T21:00:00Z", "run": "2026-12-27T12Z" },
+  "forecast": { "run": "2026-12-27T12Z", "every_h": 3, "attribution": "NOAA/NCEP GFS (NOAA Open Data Dissemination on AWS)",
+                "hours": [ { "t": 1798405200, "temp_f": 45, "wind": { "kt": 8, "dir": 170 }, "gust_kt": 15, "cover_pct": 100,
+                             "precip": "light rain", "precip_in": 0.05 } ] },
   "missing": [], "loading": [], "attribution": "NOAA/NWS (METARs, MRMS radar, GOES-East/West, GFS)."
 }
 ```
@@ -335,6 +338,7 @@ This made-up example leaves out most of the levels:
 | `radar.precip` | `none`, `aloft` (it isn't reaching the ground), or `light`, `moderate` or `heavy` with `rain`, `snow` or `rain or snow`, judged by the surface temperature |
 | `echo_top_ft_msl` | The highest echo of 18 dBZ or more, or `null` |
 | `aloft.levels` | Wind and temperature at seven pressure levels, without the ones under the ground. `time` is the hour the model gives them for |
+| `forecast.hours` | **A forecast**, unlike everything above, which is about now: every 3 hours for 48 hours, straight from NOAA's GFS model run `run`. `t` is in seconds since 1970. `precip` and `precip_in` (inches of water) cover the 3 hours up to `t`. The model's cells are about 25 km across, so it says when showers are likely around, not when one hits |
 | `missing`, `loading` | The parts left out because there's no data, and the parts still on their way (`surface` can have visibility before the rest): ask again in a few seconds |
 
 Heights ending in `_msl` are feet above sea level; `_agl` is feet above the ground at the point. A field is left out when it isn't known.

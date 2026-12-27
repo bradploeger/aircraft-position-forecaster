@@ -730,6 +730,8 @@ def main():
     ap.add_argument("--no-sat", dest="sat", action="store_false", help="don't add GOES satellite cloud cover to cloud reports")
     ap.add_argument("--no-storms", dest="storms", action="store_false", help="don't serve 3D weather radar")
     ap.add_argument("--no-cloud3d", dest="cloud3d", action="store_false", help="don't serve 3D clouds (/v2/clouds/us)")
+    ap.add_argument("--no-temp-model", dest="temp_model", action="store_false", help="work out temperature at elevation from the airports alone, without the GFS "
+                    "(tempmodel.py; about 100 MB of downloads a day)")
     ap.add_argument("--no-forecast", dest="forecast", action="store_false", help="don't add the two-day forecast to /v2/weather (about 340 MB of downloads a day)")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -757,7 +759,7 @@ def main():
         logging.info("publish: off (no MSCLO_S3_* settings): viewers read everything from this server, and the loop is kept in memory only")
     if Handler.clouds is not None:
         from maps import Maps
-        Handler.maps = Maps(Handler.clouds, publisher=pub).start()
+        Handler.maps = Maps(Handler.clouds, publisher=pub, model=args.temp_model).start()
     from aloft import Aloft
     Handler.aloft = Aloft(publisher=pub).start()
     if args.forecast:

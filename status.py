@@ -240,7 +240,7 @@ def msclo_products(h):
         if m is None:
             return None
         return {"stamp": m.built or None, "data_time": m.built or None, "size": sum(len(g) for g in m.gz.values()),
-                "note": f"{len(m.gz)} maps"}
+                "note": f"{len(m.gz)} maps" + (", temperature by our model" if getattr(m, "modelled", False) else "")}
 
     def aloft():
         a = h.aloft

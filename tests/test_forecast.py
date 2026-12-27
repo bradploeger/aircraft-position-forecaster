@@ -87,3 +87,15 @@ def test_in_the_report():
     f.build(RUN)
     d = point.report(39.0, -105.0, forecast=f, now=RUN.timestamp())
     assert "forecast" not in d["missing"] and d["forecast"]["every_h"] == 3 and d["summary"] == ""     # the summary is about now
+
+
+def test_first_hours_lean_on_the_clouds_there_now():
+    get, decode, _ = fake()                                                    # the model says 40% everywhere
+    f = forecast.Forecast(get, decode)
+    f.build(RUN + timedelta(hours=7))
+    cover = lambda hour, ahead: f.at(39.0, -105.0, None, (RUN + timedelta(hours=hour)).timestamp(), ahead)["hours"][0]["cover_pct"]
+    assert cover(8, lambda h: 100.0) == 100                                    # an hour ahead: the clouds alone
+    assert cover(7, lambda h: 100.0) == 85 and cover(6, lambda h: 100.0) == 70  # 2 and 3 hours: 25% and 50% model
+    assert cover(8, lambda h: float("nan")) == 40
+    later = f.at(39.0, -105.0, None, (RUN + timedelta(hours=8)).timestamp(), lambda h: 100.0)["hours"][1]
+    assert later["cover_pct"] == 40

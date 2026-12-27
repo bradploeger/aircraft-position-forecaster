@@ -6,7 +6,7 @@
 
    tests/traffic_vectors.json has worked answers, to check a port to another language against. */
 
-const R = 3440.065, RAD = Math.PI / 180, ACCEL_TAU = 60, MAX_AHEAD = 2700, GRACE = 120, MAX_ALT = 51000;
+const R = 3440.065, RAD = Math.PI / 180, ACCEL_TAU = 60, EASE = 300, COURSE_NM = 1, MAX_AHEAD = 2700, GRACE = 120, MAX_ALT = 51000;
 const [T, LAT, LON, ALT, GS, TRK, ACC, VR, SEL, GROUND] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 
 function distance(la1, lo1, la2, lo2) {
@@ -65,14 +65,24 @@ export function position(fix, t, way = null, land = null, end = null) {
     const [lat, lon] = ahead(fix[LAT], fix[LON], fix[TRK], fix[GS] * h / 3600);
     return { lat, lon, alt, track: fix[TRK] };
   }
+  const [lat, lon] = onRoute(fix, way, h), next = onRoute(fix, way, h + 1);
+  const still = distance(lat, lon, next[0], next[1]) < 1e-4;
+  return { lat, lon, alt, track: still ? fix[TRK] : bearing(lat, lon, next[0], next[1]) };
+}
+
+/** Along the route for h seconds, eased in: it starts off the way the aircraft was really going, and settles onto the route. */
+function onRoute(fix, way, h) {
   const d = (fix[GS] * h + fix[ACC] * ACCEL_TAU * (h - ACCEL_TAU * (1 - Math.exp(-h / ACCEL_TAU)))) / 3600;
   const last = way[way.length - 1];
-  if (d >= last[2] || d < 0) return { lat: last[0], lon: last[1], alt, track: fix[TRK] };
-  let k = 0;
-  while (k < way.length - 2 && way[k + 1][2] <= d) k++;
-  const [a, b] = [way[k], way[k + 1]], leg = b[2] - a[2];
-  const [lat, lon] = between(a[0], a[1], b[0], b[1], leg > 0 ? (d - a[2]) / leg : 0);
-  return { lat, lon, alt, track: bearing(lat, lon, b[0], b[1]) };
+  let k = 0, lat = last[0], lon = last[1];
+  if (d < last[2] && d >= 0) {
+    while (k < way.length - 2 && way[k + 1][2] <= d) k++;
+    const [a, b] = [way[k], way[k + 1]], leg = b[2] - a[2];
+    [lat, lon] = between(a[0], a[1], b[0], b[1], leg > 0 ? (d - a[2]) / leg : 0);
+  }
+  const ahead = way.find(p => p[2] >= COURSE_NM) ?? last, course = bearing(fix[LAT], fix[LON], ahead[0], ahead[1]) * RAD;
+  const nm = fix[GS] * h * Math.exp(-((h / EASE) ** 2)) / 3600, trk = fix[TRK] * RAD;
+  return [lat + (Math.cos(trk) - Math.cos(course)) * nm / 60, lon + (Math.sin(trk) - Math.sin(course)) * nm / 60 / Math.cos(lat * RAD)];
 }
 
 export class Traffic {

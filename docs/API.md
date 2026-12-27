@@ -227,6 +227,11 @@ The FAA's records and ADS-B's are separate lists, and `links` says which belong 
 **Distance along a route** `h` seconds after the fix, in nm, with ground speed `v` and acceleration `a`:
 `(v·h + 60·a·(h − 60·(1 − e^(−h/60)))) / 3600`.
 
+**Settling onto the route.** An aircraft is seldom pointed exactly at the next fix, and it doesn't swing round to it at once. So to the position
+on the route, add the difference between its own track and the course to the route's first point at least 1 nm ahead: north
+`(cos track − cos course)·s` and east `(sin track − sin course)·s`, where `s = v·h·e^(−(h/300)²)/3600` nm. It starts out the way it was
+really going and is on the route within about ten minutes. Without this, positions in the first few minutes are worse than a straight line.
+
 **Routes never change.** A new route gets a new id, so keep the ones you have. With `?routes=0` the answer leaves them out, and you fetch only
 the ones you don't have from `/v2/traffic/routes/`.
 

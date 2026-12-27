@@ -92,6 +92,7 @@ POS_MAX_AGE_S = 90                 # SWIM positions older than this are not used
 AIRPORTS_POS_AGE_S = 900            # an FAA track this recent says which flight the aircraft is on
 XTD_MAX_NM = 8.0                   # max cross-track distance to count as "on route"
 TRACK_DIFF_MAX = 45.0              # max angle between aircraft track and route leg
+COURSE_NM = 1.0                    # a point nearer than this says little about which way an aircraft is going
 DIRECT_DIFF_MAX = 12.0             # heading straight at a later route point -> "cleared direct"
 
 
@@ -162,6 +163,30 @@ class NavData:
     def __init__(self):
         self.points: dict[str, list[tuple[float, float]]] = {}
         self.airways: dict[str, list[str]] = {}
+        self.stars: dict[str, Procedure] = {}      # arrivals and departures by name, such as FROGZ5
+        self.dps: dict[str, Procedure] = {}
+
+    def _load_procedures(self, rows, store, code):
+        """STAR_RTE.csv or DP_RTE.csv: each procedure's transitions and bodies, as lists of fixes in the order flown."""
+        groups = {}
+        for r in rows:
+            name = next((x for x in (r.get(code) or "").upper().split(".") if PROC_RE.match(x)), None)
+            if name and r.get("POINT"):
+                groups.setdefault((name, r["ROUTE_PORTION_TYPE"], r["ROUTE_NAME"], r["BODY_SEQ"], r.get("ARPT_RWY_ASSOC") or ""), []).append(
+                    (int(r["POINT_SEQ"] or 0), r["POINT"].strip().upper()))
+        for (name, kind, _, _, assoc), pts in groups.items():
+            proc = store.setdefault(name, Procedure())
+            seq = [p for _, p in sorted(pts)]
+            if kind == "BODY":
+                proc.bodies.append((seq, {x.strip().upper() for x in assoc.split(",")}))
+            else:
+                proc.transitions.append(seq)
+
+    def procedure(self, store, name):
+        """By name, or by its newest or older number when that one isn't in this month's data (FROGZ4 for FROGZ5)."""
+        if name in store or not PROC_RE.match(name):
+            return store.get(name)
+        return next((store[name[:-1] + d] for d in "123456789" if name[:-1] + d in store), None)
 
     def add(self, ident, lat, lon):
         ident = ident.strip().upper()
@@ -187,6 +212,10 @@ class NavData:
                             aid = (r.get("AWY_ID") or "").strip().upper()
                             if aid and seq and aid not in self.airways:
                                 self.airways[aid] = seq
+                        continue
+                    if base in ("STAR_RTE.CSV", "DP_RTE.CSV"):
+                        star = base.startswith("STAR")
+                        self._load_procedures(rd, self.stars if star else self.dps, "STAR_COMPUTER_CODE" if star else "DP_COMPUTER_CODE")
                         continue
                     ids = [c for c in self.ID_COLS if c in cols]
                     la = next((c for c in self.LAT_COLS if c in cols), None)
@@ -221,15 +250,57 @@ class NavData:
         return min(cands, key=lambda p: gc_dist(near[0], near[1], p[0], p[1]))
 
 
+class Procedure:
+    """An arrival or a departure: transitions (en-route part) and bodies (the part near the airport, often one per runway)."""
+
+    def __init__(self):
+        self.transitions, self.bodies = [], []             # [fixes], [(fixes, {"MIA/09", "TMB"})]
+
+    def body(self, airport, runway=None, last=False):
+        """The fixes near the airport: for the runway if it's known, else those that every runway there has in common
+        (from the start of an arrival, or, with last, up to the end of a departure)."""
+        apt = airport[1:] if len(airport or "") == 4 and airport[0] == "K" else airport or ""
+        fits = [seq for seq, where in self.bodies if any(w.split("/")[0] == apt for w in where)]
+        if runway:
+            fits = [seq for seq, where in self.bodies if f"{apt}/{runway}" in where] or fits
+        if not fits:
+            return []
+        if last:
+            fits = [f[::-1] for f in fits]
+        n = 0
+        while all(len(f) > n and f[n] == fits[0][n] for f in fits):
+            n += 1
+        return fits[0][:n][::-1] if last else fits[0][:n]
+
+    def arrival(self, fix, airport, runway=None):
+        """The fixes after `fix` on the way in."""
+        body = self.body(airport, runway)
+        for tr in self.transitions:
+            if fix in tr:
+                rest = tr[tr.index(fix) + 1:]
+                return rest + (body[1:] if body and (rest or tr)[-1] == body[0] else [])
+        return body[body.index(fix) + 1:] if fix in body else body
+
+    def departure(self, fix, airport, runway=None):
+        """The fixes before `fix` on the way out."""
+        body = self.body(airport, runway, last=True)
+        for tr in self.transitions:
+            if fix in tr and (not body or tr[0] == body[-1]):
+                return (body[:-1] if body else []) + tr[:tr.index(fix)]
+        return body[:body.index(fix)] if fix in body else body
+
+
+PROC_RE = re.compile(r"^[A-Z]{3,6}[1-9]$")                                 # FROGZ5
 LATLON_RE = re.compile(r"^(\d{2})(\d{2})?([NS])(\d{3})(\d{2})?([EW])$")   # 3407N11145W / 34N111W
 FRD_RE = re.compile(r"^([A-Z]{2,5})(\d{3})(\d{3})$")                       # fix-radial-distance
 AIRPORT_RE = re.compile(r"^[A-Z0-9]{3,4}$")
 AIRWAY_RE = re.compile(r"^[A-Z]{1,2}\d{1,4}[A-Z]?$")
 
 
-def expand_route(route: str, nav: NavData, dep=None, arr=None):
-    """Turn a NAS route string into [(lat, lon, ident), ...]. Unknown tokens
-    (SIDs/STARs, speed/altitude suffixes) are skipped."""
+def expand_route(route: str, nav: NavData, dep=None, arr=None, dep_rwy=None, arr_rwy=None):
+    """Turn a NAS route string into [(lat, lon, ident), ...]. Arrivals and departures are filled in from the FAA's
+    tables; where they depend on a runway that isn't given, only the part common to every runway is. Unknown tokens
+    (speed/altitude suffixes) are skipped."""
     if not route:
         return []
     txt = route.upper().replace("+", "").replace("/.", ".")
@@ -243,6 +314,21 @@ def expand_route(route: str, nav: NavData, dep=None, arr=None):
     i = 0
     while i < len(toks):
         tok = toks[i]
+        # arrival or departure procedure
+        star, dp = nav.procedure(nav.stars, tok), nav.procedure(nav.dps, tok)
+        names = None
+        if star is not None and arr and pts and (dp is None or i > 0 and len(pts) > 1):
+            names = star.arrival(pts[-1][2], arr, arr_rwy)
+        elif dp is not None and dep and i + 1 < len(toks):
+            names = dp.departure(toks[i + 1], dep, dep_rwy)
+        if names is not None:
+            for fx in names:
+                p = nav.lookup(fx, last)
+                if p and gc_dist(last[0], last[1], p[0], p[1]) < 500 if last else p:
+                    if not pts or gc_dist(pts[-1][0], pts[-1][1], p[0], p[1]) > 0.5:
+                        pts.append((p[0], p[1], fx)); last = p
+            i += 1
+            continue
         # airway between two fixes
         if tok in nav.airways and pts and i + 1 < len(toks):
             seq = nav.airways[tok]
@@ -871,6 +957,14 @@ def along_path(path: RoutePath, dist_nm):
     seg = path.cum[k + 1] - path.cum[k]
     f = 0.0 if seg <= 0 else (dist_nm - path.cum[k]) / seg
     return gc_interp(path.lats[k], path.lons[k], path.lats[k + 1], path.lons[k + 1], f)
+
+
+def first_course(paths):
+    """The course each path sets off on: towards its first point at least COURSE_NM ahead (or its last)."""
+    k = [min(int(np.searchsorted(p.cum, COURSE_NM)), len(p.cum) - 1) for p in paths]
+    at = lambda i, f: np.array([getattr(p, f)[j] for p, j in zip(paths, i)], float)
+    zero = [0] * len(paths)
+    return gc_brg_v(at(zero, "lats"), at(zero, "lons"), at(k, "lats"), at(k, "lons"))
 
 
 def along_many(paths, dist):

@@ -10,6 +10,8 @@ through `https://ads-b.arkturis.com`.
 | `swim_ingest.py` | FAA SWIM (SCDS) ingest: SFDPS and TFMS flight plans, routes, assigned altitudes and radar positions; NASR fix/airway lookup |
 | `layers.py` | MSCLO Traffic (`/v2/traffic`): FAA flights and ADS-B aircraft as two separate layers, and the matching that puts ADS-B aircraft on their flight plan routes |
 | `clients/msclo-traffic.js` | Reference client for MSCLO Traffic: works out every position on the viewer's device |
+| `acars.py` | Reads the routes aircraft send over ACARS and VDL2 (used by the replay tool so far, not live) |
+| `tools/replay_history.py` | Scores MSCLO Traffic on real flights, from adsb.lol's ADS-B and ACARS history |
 | `ladd.py` | Drops aircraft on the FAA's LADD list from the FAA data as it arrives, with a log. Run it on its own to see the figures |
 | `status.py` | The status page for the forecaster and MSCLO, served by `feed_server.py` at `/status` |
 | `circles.py` | The 21 query circles, the 19 hub terminal areas, and the demand file shared by the other two |
@@ -237,6 +239,25 @@ Privacy (PIA) addresses are never matched by position, since that would show who
 
 **LADD aircraft** never get an FAA route, and are left out unless `SHOW_LISTED_AIRCRAFT=1` ([below](#ladd-aircraft)). Then they're added
 from `AdsbOnly` after the matching, as straight lines.
+
+**Arrivals and departures** in a route (`HONID.FROGZ5`) are filled in from NASR's `STAR_RTE.csv` and `DP_RTE.csv`. Without a runway, only the
+part every runway shares is.
+
+**Easing.** An aircraft starts off on its own track and settles onto its route over a few minutes (`ease`). Going straight for the next fix made
+the first five minutes worse than a straight line.
+
+**On real flights:** two hours of December 22, 2026 (18-20 UTC), every aircraft over the lower 48, with routes the aircraft sent over ACARS in place
+of SWIM's (`tools/replay_history.py`). About 145 aircraft were followed on routes. Error in NM, median / 90th percentile:
+
+| Seconds after the fix | Straight line | On the route, before easing and procedures | On the route now |
+|---|---|---|---|
+| 15 | 0.01 / 0.02 | 0.02 / 0.39 | 0.01 / 0.02 |
+| 60 | 0.04 / 0.28 | 0.10 / 1.54 | 0.05 / 0.27 |
+| 300 | 0.59 / 7.33 | 1.27 / 7.22 | 1.00 / 5.48 |
+| 600 | 3.07 / 22.7 | 3.28 / 13.9 | 2.83 / 12.6 |
+| 900 | 7.08 / 40.5 | 5.00 / 19.2 | 4.45 / 18.0 |
+
+Radar fixes and SWIM's own routes weren't part of this test.
 
 Measured with 7,000 made-up aircraft, 4,500 of them on routes: 0.18 s to write, against 0.07 s for `feed.npz`; 2 ms to put together an
 answer for 250 NM, against 25 ms for `/v2/point?path=1`; and 7 ms for the client to place all 7,000.

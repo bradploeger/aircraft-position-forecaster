@@ -186,6 +186,7 @@ PRIOR = {
 LOST_WEIGHT = 3.0            # value of an untracked aircraft vs. a fully stale track (tuned in simulation)
 TURN_DECAY_S = 45.0
 ACCEL_DECAY_S = 60.0
+EASE_S = 300.0               # how long an aircraft takes to settle from its own track onto its route (see ease)
 STEP_S = 10.0
 
 
@@ -275,6 +276,19 @@ def path_distance_v(gs, accel, h):
     """path_distance for arrays."""
     tau = ACCEL_DECAY_S
     return (gs * h + accel * tau * (h - tau * (1 - np.exp(-h / tau)))) / 3600.0
+
+
+def ease(lat, lon, trk, gs, routes, h):
+    """Route positions h seconds after a fix, corrected for the way the aircraft was really going. A route path heads
+    straight for the next fix, but an aircraft that isn't pointed at it doesn't swing round at once: it starts off on its
+    own track, and settles onto the route over the next few minutes. Tuned on real flights (tools/replay_history.py)."""
+    brg = np.radians(swim_mod.first_course(routes))
+    t = np.radians(np.asarray(trk, float))
+    dn, de = np.cos(t) - np.cos(brg), np.sin(t) - np.sin(brg)
+    if np.ndim(h) == 2:
+        gs, dn, de = np.asarray(gs, float).reshape(-1, 1), dn[:, None], de[:, None]
+    nm = gs * h * np.exp(-(h / EASE_S) ** 2) / 3600.0
+    return lat + dn * nm / 60.0, lon + de * nm / 60.0 / np.cos(np.radians(lat))
 
 
 def altitude_v(alt, vr, sel, gnd, horizon):
@@ -1361,7 +1375,9 @@ class Forecaster:
             alt[rt] = altitude_many(sub, t_target[rt])
             h = np.clip(t_target[rt] - np.array([tr.t for tr in sub]), 0, MAX_STALE_S + PATH_MAX_S)
             dist = path_distance_v(np.array([tr.gs for tr in sub]), np.array([tr.accel for tr in sub]), h)
-            lat[rt], lon[rt] = swim_mod.along_many([tr.route for tr in sub], dist)
+            routes, gs = [tr.route for tr in sub], np.array([tr.gs for tr in sub])
+            la, lo = swim_mod.along_many(routes, dist)
+            lat[rt], lon[rt] = ease(la, lo, [tr.trk for tr in sub], gs, routes, h)
         self._glide(trs, t_target, lat, lon, alt)
         return lat, lon, alt
 
@@ -1418,7 +1434,9 @@ class Forecaster:
             h = np.clip(T - t0, 0, MAX_STALE_S + PATH_MAX_S)
             g = lambda k: np.array([getattr(tr, k) for tr in sub], float)[:, None]
             alt[idx] = altitude_v(alt[idx][:, :1], g("vr"), g("sel_alt"), np.array([tr.on_ground for tr in sub])[:, None], h)
-            lat[idx], lon[idx] = swim_mod.along_many([tr.route for tr in sub], path_distance_v(g("gs"), g("accel"), h))
+            routes = [tr.route for tr in sub]
+            la, lo = swim_mod.along_many(routes, path_distance_v(g("gs"), g("accel"), h))
+            lat[idx], lon[idx] = ease(la, lo, [tr.trk for tr in sub], g("gs"), routes, h)
             sl, so, sa = lat[idx], lon[idx], alt[idx]
             self._glide(sub, np.broadcast_to(T, (len(sub), L)), sl, so, sa)
             lat[idx], lon[idx], alt[idx] = sl, so, sa

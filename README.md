@@ -152,6 +152,13 @@ address and the registration that came with it. If the address is on the LADD li
 Every aircraft has an `id` made of its ICAO address, registration and type (`a1b2c3-N301DN-A321`). Registration and
 type are mostly looked up by address, so they can't separate two aircraft by themselves: the check above does.
 
+### ADS-B positions that can't be right
+
+Now and then an old or garbled ADS-B position comes through looking new. One the aircraft couldn't have reached at
+700 knots, with 5 NM to spare (`ADSB_JUMP_NM`; 30 NM when its last fix was radar), is held until a second report agrees
+with it, and the aircraft carries on from its last good fix. A good report in between clears it. An airborne aircraft
+repeating exactly the same position doesn't count as agreeing.
+
 ### What a radar fix is worth
 
 When a SWIM radar fix arrives within 5 s of an ADS-B fix for the same aircraft, the forecaster measures how

@@ -1,8 +1,10 @@
-# Aircraft position forecaster
+# MSCLO: aircraft position forecaster and live weather
+
+*Pronounced "Miss Cleo".*
 
 Forecasts aircraft positions over the lower 48 up to 30 minutes ahead, from adsb.lol ADS-B data and,
 optionally, FAA SWIM flight data. Feeds [Airspace 3D](https://bradploeger.github.io/tools/airspace/) and SkyTag
-through `https://ads-b.arkturis.com`.
+through `https://msclo.arkturis.com`. The old address, `https://ads-b.arkturis.com`, gives the same answers for now and will be retired.
 
 | File | What it does |
 |---|---|
@@ -264,8 +266,7 @@ answer for 250 NM, against 25 ms for `/v2/point?path=1`; and 7 ms for the client
 
 ## Status page
 
-`feed_server.py` serves a status page at `/status` on both sites (`https://ads-b.arkturis.com/status`,
-`https://msclo.arkturis.com/status`), and the same figures as JSON at `/v2/status`. It reloads every minute.
+`feed_server.py` serves a status page at `/status` (`https://msclo.arkturis.com/status`), and the same figures as JSON at `/v2/status`. It reloads every minute.
 
 - **Forecaster**, from `status.json`, which `adsb_forecaster.py` writes every minute (`--status`): aircraft
   tracked now, split by whether their newest fix is ADS-B or radar; a chart of the same every 5 minutes

@@ -1,12 +1,14 @@
-# Forecast server API
+# MSCLO API
 
 Live aircraft over the lower 48 states, with forecasts up to 30 minutes ahead for flights on an FAA flight plan, plus airport cloud
 reports. It's free, and there is no key, no account and no tracking.
 
-**Base URL:** `https://ads-b.arkturis.com`
+**Base URL:** `https://msclo.arkturis.com`
+
+The older address, `https://ads-b.arkturis.com`, gives the same answers but is being retired: please switch.
 
 ```bash
-curl --compressed "https://ads-b.arkturis.com/v2/point/40.7/-73.9/25"
+curl --compressed "https://msclo.arkturis.com/v2/point/40.7/-73.9/25"
 ```
 
 > **Not for navigation.** Positions can be late, wrong or missing, and forecasts are estimates. Don't use this for flying, separating
@@ -28,7 +30,7 @@ Answers use the same JSON shape as the adsb.lol and ADSBExchange v2 APIs, so man
 ```python
 import gzip, json, urllib.request
 
-req = urllib.request.Request("https://ads-b.arkturis.com/v2/point/40.7/-73.9/25",
+req = urllib.request.Request("https://msclo.arkturis.com/v2/point/40.7/-73.9/25",
                              headers={"User-Agent": "my-project/1.0", "Accept-Encoding": "gzip"})
 with urllib.request.urlopen(req, timeout=10) as r:
     body = r.read()
@@ -41,7 +43,7 @@ for a in json.loads(body)["ac"]:
 **JavaScript** (works from any web page: CORS is open)
 
 ```js
-const r = await fetch("https://ads-b.arkturis.com/v2/point/40.7/-73.9/25?path=1");
+const r = await fetch("https://msclo.arkturis.com/v2/point/40.7/-73.9/25?path=1");
 if (!r.ok) throw new Error(`HTTP ${r.status}`);
 const { ac } = await r.json();
 const flights = ac.filter(a => a.type === "forecast");
@@ -351,7 +353,7 @@ Cloud below the ground (in the mountains, the lowest band can be under the surfa
 are coarse (10 km, and a whole band's height), so treat the picture as a sketch of where cloud probably is, not an observation of each cell.
 
 Like the radar, the server builds the picture only while someone is asking for it. The first request usually gets `503` with `"loading": true`;
-ask again every few seconds. MSCLO is also served under its own name, `https://msclo.arkturis.com`, which has the
+ask again every few seconds. MSCLO has its own site, `https://msclo.arkturis.com`, with the
 [full MSCLO API reference](https://msclo.arkturis.com/apidocs).
 
 An area's answer is only a piece of the national one (the cells from `north`, `west` onwards), so if you show several areas, fetch the
@@ -433,8 +435,8 @@ accounts or tracking, a small [proof-of-work step](proof-of-work.md) is being co
 - To decide where to look for aircraft, the server keeps the name of a circle 500 nm across and a time. It never keeps coordinates.
 - For the status page, the server counts how many requests of each type (point, hex, clouds and so on) arrive each hour, for 24 hours.
   That's all it keeps about them: no time finer than the hour, no location, address or anything else. See exactly what it collects, live,
-  at [ads-b.arkturis.com/status](https://ads-b.arkturis.com/status) (also at [msclo.arkturis.com/status](https://msclo.arkturis.com/status)),
-  and the raw data at [ads-b.arkturis.com/v2/status](https://ads-b.arkturis.com/v2/status).
+  at [msclo.arkturis.com/status](https://msclo.arkturis.com/status),
+  and the raw data at [msclo.arkturis.com/v2/status](https://msclo.arkturis.com/v2/status).
 - No cookies, accounts, analytics or history. Each new set of forecasts overwrites the last.
 - Your requests aren't passed on to adsb.lol, the FAA or the National Weather Service.
 - Aircraft on the FAA's **LADD** list, whose owners asked not to be shown publicly, are left out of everything.

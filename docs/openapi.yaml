@@ -1,12 +1,12 @@
 openapi: 3.0.3
 info:
-  title: Aircraft position forecast server
+  title: MSCLO
   version: "2"
   description: >-
     Live aircraft over the lower 48 states with forecasts for flights on an FAA flight plan, plus airport cloud reports.
     Free, with no key. Not for navigation. Full guide: https://github.com/bradploeger/aircraft-position-forecaster/blob/main/docs/API.md
   license: {name: ODbL-1.0 (traffic data), url: https://opendatacommons.org/licenses/odbl/1-0/}
-servers: [{url: https://ads-b.arkturis.com}]
+servers: [{url: https://msclo.arkturis.com}]
 security: []
 paths:
   /v2/point/{lat}/{lon}/{nm}:

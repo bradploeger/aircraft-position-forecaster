@@ -20,8 +20,9 @@ community flags are enough, unless LADD_REQUIRED=1 is set.
 
 Files
   industry_ladd.txt   read only: the FAA's list. Never commit it. A new one is picked up within a minute.
-  ladd_log.jsonl      one line an hour: FAA flight messages checked and dropped, which list was in use, and how many
-                      listed aircraft an hourly search of the FAA side found (always 0). No aircraft are named.
+  ladd_log.jsonl      one line an hour: FAA flight messages checked and dropped, which list was in use, how many
+                      aircraft had FAA data before anything showed they are listed (linked_late; it's removed at once), and
+                      how many an hourly search still found on the FAA side (always 0). No aircraft are named.
   ladd_stats.json     how many different aircraft were dropped from the FAA data in the last 24 hours: one number. Which
                       ones they were is only ever in Bloom filters in memory (DropCounter), so it starts over after a restart.
                       Also how many listed aircraft were on ADS-B, hour by hour for 400 days: counts only.
@@ -187,6 +188,7 @@ class LaddGate:
         self.calls: dict[str, tuple] = {}
         self.flights: dict[str, tuple] = {}
         self.checked = self.dropped = self.unread = 0  # FAA flight messages since the last log line
+        self.late = 0                                  # aircraft that had FAA data before anything showed they're listed
         self.found = 0                                 # listed aircraft the hourly search found on the FAA side
         self.installed = False                         # the FAA's list has been here at some time
         self.planes = DropCounter(clock())
@@ -243,7 +245,8 @@ class LaddGate:
             for k in [k for k, t in self.by_call.items() if now - t > CALL_KEEP_S]:
                 del self.by_call[k]
         if changed:
-            self.version += 1
+            with self.lock:
+                self.version += 1
             for st in self.stores:
                 st.purge()
 
@@ -285,13 +288,13 @@ class LaddGate:
             if hx in self.by_call and call and self.listed(callsign=call):
                 self.by_call[hx] = t
         if new:
-            self.version += 1
-        if call:
             with self.lock:
-                fresh = call not in self.calls
-                self.calls[call] = (t, hx)
-            if fresh:
                 self.version += 1
+        if call:
+            with self.lock:                                # one that has expired counts as new: FAA data was let in again
+                fresh = call not in self.calls or t - self.calls[call][0] > CALL_KEEP_S
+                self.calls[call] = (t, hx)
+                self.version += fresh
         if new or (call and fresh):
             for st in self.stores:
                 st.forget(call, hx)
@@ -306,9 +309,9 @@ class LaddGate:
             known = self.flights.get(flight_id) if flight_id else None
             if self.listed(hx, reg, call) or known:
                 whose = hx or n_number_hex(reg) or n_number_hex(call) or (known or ("", call))[1]
-                if call not in self.calls:
-                    self.version += 1
+                fresh = call not in self.calls or now - self.calls[call][0] > CALL_KEEP_S
                 self.calls[call] = (now, whose)
+                self.version += fresh                      # after it's in: the Forecaster looks as soon as this changes
                 if flight_id:
                     self.flights[flight_id] = (now, whose)
             elif call in self.calls and now - self.calls[call][0] <= CALL_KEEP_S:
@@ -365,8 +368,8 @@ class LaddGate:
         with self.lock:
             c, d, u = self.checked, self.dropped, self.unread
             self.checked = self.dropped = self.unread = 0
-        self.write_log("hour", now, messages_checked=c, messages_dropped=d, messages_not_read=u, found_on_faa_side=self.found)
-        self.found, self._last_log = 0, now
+        self.write_log("hour", now, messages_checked=c, messages_dropped=d, messages_not_read=u, linked_late=self.late, found_on_faa_side=self.found)
+        self.found, self.late, self._last_log = 0, 0, now
 
     def housekeeping(self, now, search=None):
         """search() counts the listed aircraft on the FAA side; called before each hourly log line."""
@@ -445,11 +448,11 @@ def report(stats_path="ladd_stats.json", log_path="ladd_log.jsonl", lines=24, no
             recs = [json.loads(x) for x in f.readlines()[-lines:]]
     except (OSError, ValueError):
         recs = []
-    out += ["", f"{'Time (UTC)':17} {'Event':13} {'Checked':>10} {'Dropped':>9} {'Not read':>9} {'Found':>6}  FAA data"]
+    out += ["", f"{'Time (UTC)':17} {'Event':13} {'Checked':>10} {'Dropped':>9} {'Not read':>9} {'Late':>6} {'Found':>6}  FAA data"]
     for r in recs:
-        nums = [r.get(k) for k in ("messages_checked", "messages_dropped", "messages_not_read", "found_on_faa_side")]
-        a, b, c, e = ("" if v is None else f"{v:,}" for v in nums)
-        out.append(f"{r['time'][:16].replace('T', ' '):17} {r['event']:13} {a:>10} {b:>9} {c:>9} {e:>6}  {r['faa_data']}: {r['why']}")
+        nums = [r.get(k) for k in ("messages_checked", "messages_dropped", "messages_not_read", "linked_late", "found_on_faa_side")]
+        a, b, c, l, e = ("" if v is None else f"{v:,}" for v in nums)
+        out.append(f"{r['time'][:16].replace('T', ' '):17} {r['event']:13} {a:>10} {b:>9} {c:>9} {l:>6} {e:>6}  {r['faa_data']}: {r['why']}")
     return "\n".join(out)
 
 

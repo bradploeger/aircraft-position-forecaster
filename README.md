@@ -22,6 +22,7 @@ through `https://msclo.arkturis.com`. The old address, `https://ads-b.arkturis.c
 | `satclouds.py` | Live cloud cover by height band from the GOES-East satellite, added to the cloud reports. Needs h5py. Run it on its own to test the download |
 | `storms.py` | 3D weather radar from the National Weather Service's MRMS mosaic, for the website's 3D views. Run it on its own to test the download |
 | `maps.py`, `aloft.py` | The national surface maps from airport reports (temperature, wind, visibility and the rest), and winds aloft from the GFS model |
+| `rainfall.py` | The last 24 hours of rain and melted snow: radar corrected with about 7,000 gauges, scored by `tools/score_rain.py` |
 | `forecast.py` | The next two days at the ground from the GFS model, every 3 hours, for the point report. About 340 MB of downloads a day; `--no-forecast` turns it off |
 | `point.py` | The weather at a point, `/v2/weather/{lat}/{lon}`: every MSCLO product read at one place, with radar at each height. An estimate, and every answer says so |
 | `tools/score_clouds.py` | Scores moving the clouds: still, measured motion, winds aloft and the GFS model, against the satellite pictures 15 minutes to 3 hours later |

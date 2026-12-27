@@ -259,6 +259,13 @@ def msclo_products(h):
         t = f.run_time and f.run_time.timestamp()
         return {"stamp": t, "data_time": t, "note": f"{len(f.steps)} steps" if f.steps else ""}
 
+    def rainfall():
+        r = getattr(h, "rainfall", None)
+        if r is None:
+            return None
+        return {"stamp": r.when, "data_time": r.when, "size": sum(len(g) for g in r.gz.values()),
+                "note": f"{r.used:,} gauges, {r.dropped:,} left out" if r.when else ""}
+
     def publisher():
         p = getattr(h, "publisher", None)
         if p is None:
@@ -276,6 +283,7 @@ def msclo_products(h):
         Product("Surface maps", maps, 45 * 60, about="National maps from airport reports, every 30 minutes"),
         Product("Winds aloft", aloft, 12 * 3600, about="GFS model, every 6 hours (age is from the model run)"),
         Product("Forecast", forecast, 14 * 3600, about="GFS model, two days for the point report, every 6 hours (age is from the model run)"),
+        Product("24-hour rainfall", rainfall, 4 * 3600, about="MRMS radar corrected with MADIS gauges, every hour (age is from the end of the 24 hours)"),
         Product("Object storage", publisher, 3600, about="Uploads for the viewers"),
     ]
 

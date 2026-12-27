@@ -189,3 +189,13 @@ def test_motion_at_a_point_and_height():
     assert m.rate_at(g, LAT, LON, 1.0) == (2, 4)
     assert np.allclose(m.rate_at(g, LAT, LON, 7.0), (2, 7)) and np.allclose(m.rate_at(g, g.north, g.west, 13), (2, 10))
     assert motion.Motion().rate_at(g, LAT, LON, 1.0) is None
+
+
+def test_density_altitude():
+    pa = point.pressure_altitude(5430, 30.12)
+    assert round(pa) == 5254                                                    # each inch of pressure is worth about 1,000 ft
+    assert abs(point.density_altitude(pa, 15 - pa * 0.0019812) - pa) < 0.1      # a standard day
+    assert point.density_altitude(pa, 35) > 8500
+    assert 100 < point.density_altitude(pa, 35, 15) - point.density_altitude(pa, 35) < 400      # damp air is thinner
+    for ft, inhg, c, want in ((5430, 29.92, 35, 8848), (0, 30.7, -30, -6837)):  # the same as Brad's E6B, bradploeger.com/tools/e6b
+        assert abs(point.density_altitude(point.pressure_altitude(ft, inhg), c) - want) < 1

@@ -29,6 +29,7 @@ import maps
 
 KM_FT = 3280.84
 STATION_MAX_NM = maps.GAP_KM / 1.852    # the nearest station's report is used out to here, as in the visibility map
+ISA_FT, ISA_POWER, ISA_INHG = 145442.16, 0.190263, 29.92126       # the standard atmosphere up to 36,000 ft
 PRECIP_DBZ = 20                         # weaker echoes are mostly drizzle that dries up, insects or clutter
 LOW_FT = 5000                           # rain or snow at the ground is judged by the strongest echo this far up: far from a
                                         # radar its beam passes over the lowest heights, which then look empty
@@ -124,7 +125,21 @@ def station(lat, lon, clouds, now):
     return best
 
 
-def surface(lat, lon, m, clouds, now):
+def pressure_altitude(ft, altimeter_inhg):
+    """Feet in the standard atmosphere where the pressure is the one at `ft` with this altimeter setting."""
+    return ISA_FT - (ISA_FT - ft) * (altimeter_inhg / ISA_INHG) ** ISA_POWER
+
+
+def density_altitude(pressure_ft, temp_c, dew_c=None):
+    """Feet in the standard atmosphere where the air is as thin as it is here, below 36,000 ft. Dry air, as E6Bs and aircraft
+    manuals have it, or with a dew point, counting the humidity too (damp air is lighter)."""
+    p = (1 - pressure_ft / ISA_FT) ** (1 / ISA_POWER)                            # of the standard sea-level pressure
+    vapor = 0 if dew_c is None else 6.112 * math.exp(17.67 * dew_c / (dew_c + 243.5)) / (p * ISA_INHG * maps.MB_PER_INHG)
+    density = p * 288.15 / (temp_c + 273.15) * (1 - 0.378 * vapor)
+    return ISA_FT * (1 - density ** (ISA_POWER / (1 - ISA_POWER)))
+
+
+def surface(lat, lon, m, clouds, now, ground=None):
     out, when = {}, None
     gz = dict(m.gz) if m is not None else {}
 
@@ -150,6 +165,14 @@ def surface(lat, lon, m, clouds, now):
     if got:
         out["pressure_mb"] = round(got[1][0], 1)
         out["altimeter_inhg"] = round(got[1][0] / maps.MB_PER_INHG, 2)
+        if ground is not None:
+            high = pressure_altitude(ground, out["altimeter_inhg"])
+            out["pressure_altitude_ft"] = int(round(high, -1))
+            if "temp_f" in out:
+                c = [(out[k] - 32) / 1.8 for k in ("temp_f", "dew_point_f") if k in out]
+                out["density_altitude_dry_ft"] = int(round(density_altitude(high, c[0]), -1))
+                if len(c) == 2:
+                    out["density_altitude_ft"] = int(round(density_altitude(high, *c), -1))
     got = at("wind")
     if got:
         out["wind"] = wind(*got[1])
@@ -329,7 +352,7 @@ def report(lat, lon, clouds=None, surface_maps=None, cloud3d=None, storms=None, 
     scan = storms.current() if storms is not None else None
     moving = getattr(cloud3d, "motion", None)
     parts, loading = {}, []
-    parts["surface"] = surface(lat, lon, surface_maps, clouds, now)
+    parts["surface"] = surface(lat, lon, surface_maps, clouds, now, ground)
     parts["sky"] = sky(lat, lon, vol, ground, clouds, moving, now) if vol is not None else None
     parts["radar"] = radar(lat, lon, scan, ground, (parts["surface"] or {}).get("temp_f")) if scan is not None else None
     parts["aloft"] = winds(lat, lon, aloft.gz, ground) if aloft is not None and aloft.gz is not None else None

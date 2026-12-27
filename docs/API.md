@@ -309,6 +309,7 @@ This made-up example leaves out most of the levels:
   "summary": "47 °F, feels like 44. Light rain. Mostly cloudy, ceiling about 3,900 ft. Wind from the southeast at 5 kt. Visibility 6 miles.",
   "notice": "Estimated conditions, extrapolated by a model from nearby data. May be incorrect. Not for real-world flight planning or safety decisions.",
   "surface": { "temp_f": 47, "feels_like_f": 44, "dew_point_f": 40, "humidity_pct": 78, "pressure_mb": 1021.0, "altimeter_inhg": 30.15,
+               "pressure_altitude_ft": -100, "density_altitude_ft": -810, "density_altitude_dry_ft": -920,
                "wind": { "kt": 5, "dir": 146 }, "feel": "cool", "hug": 9, "hug_word": "decent", "time": "2026-12-27T19:30:29Z",
                "visibility_mi": 6, "visibility_from": { "id": "KBFI", "nm": 3.3, "t": 1798397580, "wx": "-RA" } },
   "sky": { "cover_pct": 88, "ceiling_ft_agl": 3900, "ceiling_from": { "id": "KBFI", "nm": 3.3, "t": 1798397580, "layers": [["BKN", 3900]] },
@@ -330,6 +331,7 @@ This made-up example leaves out most of the levels:
 | `lat`, `lon` | The point, rounded to 0.1° |
 | `elev_ft` | The ground's average height over that 0.1° cell. On a mountainside it can be well off the exact spot's |
 | `surface` | From the [national maps](#endpoints), at `elev_ft`. `wind.dir` is where the wind comes from, in degrees true; left out when it's calm |
+| `pressure_altitude_ft`, `density_altitude_ft` | At `elev_ft`, from `altimeter_inhg` and `temp_f`. Density altitude counts the humidity (from `dew_point_f`); `density_altitude_dry_ft` is for dry air, as E6Bs and most aircraft manuals work it out, and is a little lower |
 | `visibility_mi`, `visibility_from` | The nearest station's newest report, within 86 nm: `10` means 10 or more. `t` is when it reported, `wx` its weather codes |
 | `sky.layers` | Cloud above the ground, bottom to top, from the [3D clouds](#3d-clouds): `FEW`, `SCT`, `BKN` or `OVC`, the percent of the sky covered, base and top. Heights are coarse (about 1,600 ft). The satellite picture at `time` is carried `carried_min` minutes along the clouds' [measured motion](#the-loop), to now |
 | `ceiling_ft_agl` | The lowest `BKN` or `OVC` cloud, from the nearest station within 30 nm (`ceiling_from`, with its own `layers` in feet above it), or from `layers` when there's none. `null` means no ceiling. It can differ from `layers`, and is the better of the two near the ground |

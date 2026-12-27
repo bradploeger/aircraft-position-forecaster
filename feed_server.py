@@ -44,7 +44,9 @@ Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
                                         see maps.py. name: temp, temp-elevation, feels-like, dew-point,
                                         humidity, feel, hug, pressure, wind, visibility, and winds-aloft (from the GFS model
                                         every 6 hours: wind and temperature at seven levels, see aloft.py).
-                                        503 until the first maps are built
+                                        503 until the first maps are built. Also rain-24h, the last 24 hours of rain and melted
+                                        snow from radar corrected with gauges, and rain-24h-radar, radar alone (every hour, see
+                                        rainfall.py)
   /v2/weather/{lat}/{lon}               the weather at a point, read off every product above: surface, sky, radar at each
                                         height, winds aloft, a sentence or two, and the next two days. JSON; see point.py
   /health                               feed age and counts (for monitoring)
@@ -373,7 +375,7 @@ ROUTES = [
     (re.compile(rf"^/v2/clouds/3d/{NUM}/{NUM}/{NUM}/?$"), "cloud3d"),
     (re.compile(r"^/v2/storms/us/?$"), "storms"),
     (re.compile(rf"^/v2/weather/{NUM}/{NUM}/?$"), "weather"),
-    (re.compile(r"^/v2/maps/us/([a-z\-]+)/?$"), "maps"),
+    (re.compile(r"^/v2/maps/us/([a-z0-9\-]+)/?$"), "maps"),
     (re.compile(rf"^/v2/storms/{NUM}/{NUM}/{NUM}/?$"), "storms"),
     (re.compile(r"^/v2/all/?$"), "all"),
     (re.compile(r"^/v2/hex/([0-9a-fA-F,]{6,})/?$"), "hex"),
@@ -413,6 +415,7 @@ class Handler(BaseHTTPRequestHandler):
     maps = None
     aloft = None
     forecast = None
+    rainfall = None
     publisher = None
     watch: status.ProductWatch = None
     status_path = None                      # status.json written by adsb_forecaster.py
@@ -556,8 +559,16 @@ class Handler(BaseHTTPRequestHandler):
                 if self.aloft.gz is None:
                     return self._send(503, {"msg": "downloading the first model run", "loading": True}, max_age=0)
                 return self._send_storms(self.aloft.gz, max_age=300)
+            from rainfall import NAMES as RAIN
+            if m.group(1) in RAIN:
+                if self.rainfall is None:
+                    return self._send(503, {"msg": "rainfall totals are turned off on this server"}, max_age=0)
+                gz = self.rainfall.gz.get(m.group(1))
+                if gz is None:
+                    return self._send(503, {"msg": "waiting for a day of radar and gauges", "loading": True}, max_age=0)
+                return self._send_storms(gz, max_age=300)
             if m.group(1) not in NAMES:
-                return self._send(404, {"msg": "no such map; try " + ", ".join(NAMES + ("winds-aloft",))})
+                return self._send(404, {"msg": "no such map; try " + ", ".join(NAMES + ("winds-aloft",) + RAIN)})
             if self.maps is None:
                 return self._send(503, {"msg": "the surface maps are turned off on this server"}, max_age=0)
             gz = self.maps.gz.get(m.group(1))
@@ -739,6 +750,7 @@ def main():
     ap.add_argument("--no-temp-model", dest="temp_model", action="store_false", help="work out temperature at elevation from the airports alone, without the GFS "
                     "(tempmodel.py; about 100 MB of downloads a day)")
     ap.add_argument("--no-forecast", dest="forecast", action="store_false", help="don't add the two-day forecast to /v2/weather (about 340 MB of downloads a day)")
+    ap.add_argument("--no-rainfall", dest="rainfall", action="store_false", help="don't make the 24-hour rainfall maps (about 110 MB of downloads a day)")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     memory.tune()
@@ -771,6 +783,9 @@ def main():
     if args.forecast:
         from forecast import Forecast
         Handler.forecast = Forecast().start()
+    if args.rainfall:
+        from rainfall import Rainfall
+        Handler.rainfall = Rainfall(publisher=pub).start()
     if args.storms and Storms:
         Handler.storms = Storms(publisher=pub).start()
     elif args.storms:

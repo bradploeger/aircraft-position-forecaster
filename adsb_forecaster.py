@@ -22,6 +22,8 @@ ADS-B position forecaster for the lower 48 (adsb.lol v2 API + optional FAA SWIM)
 - Spreads a daily query budget (adsb.lol's quota, 500 by default) across the UTC day, less one spare, with
   the last request at 23:59:55 UTC. If so many are left that they only just fit in 22 s apart, they go out
   even with nobody looking, so none go to waste.
+- With ADSBITALIA=1 it also asks ADSBItalia, a second ADS-B source, about the circles being viewed (adsbitalia.py).
+  That has its own request rate and touches none of the rules above; if it fails, adsb.lol carries on alone.
 - Dead-reckons each aircraft with ground speed + track (wind included), decaying turn
   rate, acceleration, and vertical rate capped at the selected/assigned altitude.
 - With SWIM (swim_ingest.py) it also:
@@ -74,6 +76,7 @@ import numpy as np
 
 from circles import HUB_CENTERS, TERMINAL_RADIUS_NM, CIRCLES, LAYOUT, read_demand
 from ladd import LaddGate
+import adsbitalia
 import layers as layers_mod
 
 try:
@@ -1134,7 +1137,7 @@ class Candidate:
 
 class Forecaster:
     def __init__(self, fetch=None, clock=time.time, swim=None, min_interval=MIN_INTERVAL_S, fetch_box=None, gate=None,
-                 runways=None):
+                 runways=None, italia=None):
         self.tracks: dict[str, Track] = {}
         self.err = ErrorModel()
         self.radar = RadarModel()
@@ -1164,6 +1167,8 @@ class Forecaster:
         self.api = self.access[0]              # the one in use
         self.last_request = -math.inf          # when the last request to adsb.lol went out, whatever it was
         self.request_log = ""                  # file that keeps it across restarts, set by run()
+        self.italia = italia                   # adsbitalia.Source or None
+        self.italia_new = 0                    # aircraft it showed us that weren't tracked, since the last log line
         self.demand_path = DEMAND_PATH         # "" = poll everywhere, as before demand weighting
         self.demand: dict = {}
         self._demand_warned = False
@@ -1862,7 +1867,7 @@ class Forecaster:
         pub = self.public_snapshot(snap, omax)
         if self.show_listed:
             pub += self.adsb_only.public_snapshot(self.adsb_only.snapshot(now, lead_s), omax)
-        return {"generated": now, "lead_s": lead_s, "attribution": "Contains data from adsb.lol (ODbL)", "aircraft": pub}
+        return {"generated": now, "lead_s": lead_s, "attribution": self.credit(), "aircraft": pub}
 
     def feed_data(self, now):
         """The public traffic feed. The two sides meet here and nowhere else: this side, which has FAA data and no
@@ -1875,7 +1880,7 @@ class Forecaster:
             meta, P, S = meta + m2, np.concatenate([P, P2]), np.concatenate([S, S2])
         head = {"generated": now, "leads": list(FEED_LEADS), "max_stale": MAX_STALE_S, "path_max": PATH_MAX_S,
                 "observed_max": round(omax, 1),
-                "attribution": "Contains data from adsb.lol (ODbL). Forecast positions only where FAA route data exists; "
+                "attribution": self.credit() + ". Forecast positions only where FAA route data exists; "
                                "otherwise last reported positions. Not for navigation.",
                 "aircraft": meta}
         return head, P, S
@@ -2178,6 +2183,7 @@ class Forecaster:
         self.refresh_radar_ages(now)
         self._strip_listed()
         self.merge_swim(now)
+        self._italia_step(now)
         self.select_access(now)
         if now < self.rate.pause_until:
             return
@@ -2208,6 +2214,28 @@ class Forecaster:
         except Exception as e:
             logging.warning("query %s failed: %s", cand.name, e)
         self.query_log.append((now, "circle", ok))
+
+    def _italia_step(self, now):
+        """Takes in ADSBItalia's last answer, and asks about the next circle being viewed when it's time."""
+        src = self.italia
+        if src is None:
+            return
+        got = src.take()
+        if got is not None:
+            name, data = got
+            try:                                           # a Candidate of its own: the circles' timing is adsb.lol's
+                n, new = self.ingest(Candidate(name, *CIRCLES[name]), data, now)
+                self.italia_new += new
+                logging.debug("ADSBItalia %-4s: %4d ac, %3d new", name, n, new)
+            except Exception:
+                logging.exception("ADSBItalia: answer not used")
+        if src.due(now):
+            self.refresh_demand(now)
+            src.start({k: c for k, c in CIRCLES.items() if not self.demand_path or k in self.demand}, now)
+
+    def credit(self) -> str:
+        """Where the ADS-B positions come from, for everything published."""
+        return "Contains data from adsb.lol (ODbL)" + (f" and {adsbitalia.CREDIT}" if self.italia is not None else "")
 
     def _box_step(self, now):
         """One query for the whole lower 48, when it is due."""
@@ -2303,6 +2331,7 @@ class Forecaster:
                 "position_age_s": round(self.age_sum / len(self.box_seen), 1) if box and self.box_seen else None,
                 "watched": bool(self.demand) or not self.demand_path or self.must_send(now),
             },
+            **({"adsbitalia": self.italia.status(now)} if self.italia is not None else {}),
             "error_model": err,
             "error_dropped": self.err.dropped,
             "ab": {k: {"route_nm": round(math.sqrt(r), 3), "dr_nm": round(math.sqrt(d), 3), "n": n,
@@ -2420,6 +2449,11 @@ class Forecaster:
                 mode = f"whole country, now about every {self.box_interval(now):.0f} s, age sum {self.age_sum:.0f} s" if self.box_mode(now) else self.rate.status(now)
                 logging.info("tracking %d | %s | %s | viewed: %s", len(self.tracks), mode,
                              self.budget.status(now), ", ".join(sorted(self.demand)) or "nothing")
+                if self.italia is not None:
+                    st = self.italia.status(now)
+                    logging.info("ADSBItalia: %d requests in 24 h, %d failed | %d aircraft added since the last line",
+                                 st["day"], st["failed"], self.italia_new)
+                    self.italia_new = 0
                 logging.info("error model: %s", self.err.summary())
                 logging.info(self.radar.summary(self.err))
                 if self.swim is not None:
@@ -2510,7 +2544,7 @@ if __name__ == "__main__":
             logging.error("SWIM connection failed (%s); continuing with ADS-B only", e)
     elif swim_mod is None:
         logging.warning("swim_ingest.py not found: SWIM features disabled")
-    fc = Forecaster(swim=swim, min_interval=args.min_interval, gate=gate)
+    fc = Forecaster(swim=swim, min_interval=args.min_interval, gate=gate, italia=adsbitalia.from_env())
     fc.layers_path = args.layers
     fc.query_jitter_nm, fc.time_jitter = max(0.0, args.jitter_nm), max(0.0, args.time_jitter)
     fc.budget.limit, fc.demand_path = max(0, args.daily_budget), args.demand

@@ -445,7 +445,8 @@ class Layers:
         head = {"generated": round(now, 1), "max_age_s": af.MAX_STALE_S, "line_max_s": round(line_max, 1),
                 "sigma_step_s": af.ErrorModel.BIN_S,
                 "sigma": {p: [round(float(v), 2) for v in np.sqrt(fc.err.curve(p)[t])] for p in af.PHASES},
-                "radar_age_s": {p: round(v, 1) for p, v in fc.radar_ages.items()}}
+                "radar_age_s": {p: round(v, 1) for p, v in fc.radar_ages.items()},
+                "adsb_credit": fc.credit()}            # feed_server.py moves it to "attribution"
         rows = [r for _, r in faa] + [r for _, r in adsb]
         return {"head": head, "faa": [r.js for _, r in faa], "adsb": [r.js for _, r in adsb], "hex": [hx for hx, _ in adsb],
                 "links": links, "partner": np.array(partner, np.int32), "froute": froute, "lroute": lroute,

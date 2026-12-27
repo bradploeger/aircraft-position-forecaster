@@ -89,7 +89,7 @@ All are `GET` and return JSON. A trailing slash is allowed.
 | `/v2/clouds/us/frames` | The last eight hours of national cloud pictures, and how the weather is moving. See [The loop](#the-loop) |
 | `/v2/clouds/us/at/{id}` | One of those pictures |
 | `/health` | Whether the feed is fresh, how many aircraft it holds, and how many requests of each type the server answered in the last 24 hours |
-| `/v2/status` | The server's own status as JSON: aircraft counts over 24 hours, adsb.lol queries, the error model, and the state of each MSCLO product, and requests per type per hour. `/status` shows it as a page |
+| `/v2/status` | The server's own status as JSON: aircraft counts over 24 hours, adsb.lol queries, ADSBItalia requests when it's in use, the error model, and the state of each MSCLO product, and requests per type per hour. `/status` shows it as a page |
 
 - Latitude and longitude are decimal degrees; west and south are negative. Write them as plain numbers (`40.7`, not `4.07e1`).
 - **Locations are rounded to 0.1°** for [privacy](#privacy), and the radius is widened by 4.5 nm so nothing near you is missed. You can get
@@ -539,6 +539,7 @@ The code is all in this repository, so you can check. It follows [this manifesto
 | Source | Terms |
 |---|---|
 | ADS-B positions: [adsb.lol](https://adsb.lol) | [Open Database License (ODbL) 1.0](https://opendatacommons.org/licenses/odbl/1-0/) |
+| More ADS-B positions, when `attribution` names it: [ADSBItalia](https://adsbitalia.it) | [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/): credit "ADSBItalia (adsbitalia.it)", non-commercial use only, share alike |
 | Flight plans, routes and radar positions: FAA SWIM | May be shared in derived form. Don't present it as FAA data or use it for operations that affect the National Airspace System, and respect the LADD list |
 | Cloud reports: NOAA/National Weather Service | U.S. public domain. Credit is appreciated, and don't suggest NWS endorses you |
 | Satellite clouds: NOAA GOES-East and GOES-West, via NOAA Open Data on AWS | U.S. public domain. Credit NOAA, and don't suggest NOAA endorses you |
@@ -551,7 +552,8 @@ What the ODbL asks of you, in short (the license itself is what counts):
 - **Share alike:** if you publish a database built from this one, offer it under the ODbL too.
 - **Keep it open:** don't lock it up with technical measures unless you also offer an unlocked copy.
 
-The traffic database served here is offered under the ODbL for the same reason. `/v2/all?path=1` returns all of it, and this repository holds the
+The traffic database served here is offered under the ODbL for the same reason. When `attribution` also names ADSBItalia, the positions
+that came from it stay under CC BY-NC-SA 4.0, so don't use those answers commercially. `/v2/all?path=1` returns all of it, and this repository holds the
 method that makes it.
 
 ## Run your own

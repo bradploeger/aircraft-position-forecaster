@@ -21,7 +21,8 @@ Spreading: each cell is a weighted average of the airports within REACH_KM, the 
 than GAP_KM from every airport is left blank (open ocean, deep Mexico).
 
 Temperature at elevation: airports sit in valleys and on plains, so spreading their readings paints the mountains as
-warm as the valleys. Instead, around every spot, the airports nearby are fitted to temperature = a + b * elevation,
+warm as the valleys. tempmodel.py works out how each spot differs from the airports around it. When it can't (it needs
+the GFS model), around every spot the airports nearby are fitted to temperature = a + b * elevation,
 weighted by distance, so b is the temperature change with height that the airports themselves measured there
 (cooling with height normally, warming in a valley inversion). Where the nearby airports are all at about the same
 height, b leans on the standard 6.5 C per km. The spot's temperature is then a + b * its average ground elevation
@@ -264,8 +265,9 @@ def load_elevation(path=ELEVATION_FILE):
         return None
 
 
-def build(obs, when, elev_km=None):
-    """{name: binary answer} for the surface readings obs (clouds.surface())."""
+def build(obs, when, elev_km=None, model=None):
+    """{name: binary answer} for the surface readings obs (clouds.surface()). model: tempmodel.Model, for the temperature at
+    elevation; without it (or while it has nothing), the fit between the airports alone."""
     def col(*keys):
         rows = [o for o in obs if all(o.get(k) is not None for k in keys)]
         return rows, np.array([o["lat"] for o in rows]), np.array([o["lon"] for o in rows])
@@ -293,7 +295,9 @@ def build(obs, when, elev_km=None):
     rows, la, lo = col("temp_c", "elev_m")
     if len(rows) >= 50 and elev_km is not None:
         sz = np.array([o["elev_m"] for o in rows]) / 1000
-        t_c = at_elevation(FINE, elev_km, la, lo, sz, np.array([o["temp_c"] for o in rows]), LAPSE_C_KM, LAPSE_LIMITS)
+        t_c = model.map(obs, when) if model is not None else None
+        if t_c is None:
+            t_c = at_elevation(FINE, elev_km, la, lo, sz, np.array([o["temp_c"] for o in rows]), LAPSE_C_KM, LAPSE_LIMITS)
         t_f = t_c * 9 / 5 + 32
         out["temp-elevation"] = pack(FINE, [("temp", t_f)], "F", 60, 1, when, len(rows))
         drows, dla, dlo = col("dew_c", "elev_m")
@@ -327,19 +331,30 @@ NAMES = ("temp", "temp-elevation", "feels-like", "dew-point", "humidity", "feel"
 
 
 class Maps:
-    def __init__(self, clouds, publisher=None):
+    def __init__(self, clouds, publisher=None, model=False):
         self.clouds, self.publisher = clouds, publisher
         self.gz = {}                # name -> the newest map, gzipped
+        self.modelled = False       # did the newest temperature at elevation come from tempmodel.py?
         self.built = 0.0
         self.elev = load_elevation()
         if self.elev is None:
             logging.warning("maps: no %s, so no temp-elevation or feels-like maps (run tools/build_elevation.py)", ELEVATION_FILE)
+        self.model = None           # tempmodel.Model, if it's on
+        if model and self.elev is not None:
+            try:
+                import tempmodel
+                if tempmodel.aloft.eccodes is not None:
+                    self.model = tempmodel.Model(self.elev, FINE)
+            except (OSError, ValueError, KeyError) as e:
+                logging.warning("maps: no temperature model: %s", e)
 
     def build(self):
         obs = list(self.clouds.surface) if self.clouds else []
         if len(obs) < 50:
             return False            # the airport reports haven't arrived yet
-        made = build(obs, self.clouds.loaded or time.time(), self.elev)
+        when = self.clouds.loaded or time.time()
+        self.modelled = self.model is not None and self.model.gfs(when) is not None
+        made = build(obs, when, self.elev, self.model)
         for name, body in made.items():
             gz = gzip.compress(body, 6)
             self.gz[name] = gz
@@ -348,10 +363,19 @@ class Maps:
         self.built = time.time()
         return bool(made)
 
+    def _load_model(self):
+        """Gets the GFS fields the temperature model needs for the next build. Without them, build() does without."""
+        try:
+            if self.model is not None and not self.model.load():
+                logging.warning("maps: no GFS run for the temperature model yet")
+        except Exception as e:
+            logging.warning("maps: temperature model: %s: %s", type(e).__name__, e)
+
     def run(self):
         fails, first = 0, True
         while True:
             try:
+                self._load_model()
                 t0 = time.time()
                 ok = self.build()
                 if ok and (fails or first):

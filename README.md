@@ -21,6 +21,7 @@ through `https://msclo.arkturis.com`. The old address, `https://ads-b.arkturis.c
 | `clouds.py` | Airport cloud reports from the National Weather Service, for SkyTag's "above clouds" check. Run it on its own to test the download |
 | `satclouds.py` | Live cloud cover by height band from the GOES-East satellite, added to the cloud reports. Needs h5py. Run it on its own to test the download |
 | `storms.py` | 3D weather radar from the National Weather Service's MRMS mosaic, for the website's 3D views. Run it on its own to test the download |
+| `tempmodel.py`, `data/temperature-model.json` | Our own model of how temperature changes with the ground, for the temperature-at-elevation map, and its weights |
 | `maps.py`, `aloft.py` | The national surface maps from airport reports (temperature, wind, visibility and the rest), and winds aloft from the GFS model |
 | `rainfall.py` | The last 24 hours of rain and melted snow: radar corrected with about 7,000 gauges, scored by `tools/score_rain.py` |
 | `forecast.py` | The next two days at the ground from the GFS model, every 3 hours, for the point report. About 340 MB of downloads a day; `--no-forecast` turns it off |
@@ -32,6 +33,7 @@ through `https://msclo.arkturis.com`. The old address, `https://ads-b.arkturis.c
 | `motion.py` | How the weather is moving, from two pictures of the loop (block matching at three heights) |
 | `objstore.py`, `publish.py` | Object storage (S3 compatible, such as Linode's): publishes the national pictures and the loop for viewers to read from the bucket |
 | `deploy/` | systemd units, the nginx location block, and a WireGuard script for an adsb.lol feeder (below) |
+| `tools/fit_temperature.py` | Chooses the temperature model's weights from a year of airport and climate station readings, and scores it on days and stations it never saw |
 
 **Using the API?** See the [API guide](docs/API.md) for every endpoint and field, with examples, limits, privacy and data terms, or the
 [OpenAPI description](docs/openapi.yaml).
@@ -231,6 +233,29 @@ MSCLO_S3_SECRET_KEY=...
 ```
 
 The key needs read and write access to the bucket. The server turns on CORS for the bucket when it starts.
+
+## Temperature at elevation
+
+Most airports sit in valleys and on plains, so the temperature map has to work out how warm it is on the ground above them. A fixed
+rate (the textbook's 3.6 °F per 1,000 ft) is often wrong: over 2026, the best single rate in the West ran from about 1.0 °F per 1,000 ft
+at 8 AM Mountain time to 3.9 °F at 2 PM. `tempmodel.py` is our own model of it. The airports nearby set the level, and the model says
+how a spot differs from them, from its height, the humidity, time of day, season, wind and cloud, whether it stands above or below the land
+around it (cold air pools in valleys), and what NOAA's GFS model has for the air there.
+
+`tools/fit_temperature.py` chose the weights on 45,109 readings, and scored the model on days and stations it never saw. Typical error, in °F, with
+each station estimated at its own height:
+
+| | Nearest airport | Airports alone, fitted (before) | This model |
+|---|---|---|---|
+| Climate stations, West | 4.71 | 3.40 | **2.80** |
+| Climate stations, East | 1.84 | 1.70 | **1.57** |
+| Held-back airports, West | 3.97 | 2.82 | **2.42** |
+| Held-back airports, East | 2.01 | 1.69 | **1.57** |
+| Fire-weather stations, West | 6.06 | 4.12 | **3.23** |
+| Fire-weather stations, East | 2.35 | 2.03 | **1.92** |
+
+The map gives the temperature at the average height of a 0.1° cell, so in the mountains it can be further off than this at any one spot. The model
+needs eccodes and downloads GFS fields every few hours; without them, or with `--no-temp-model`, the map falls back to the airports alone.
 
 ## MSCLO Traffic
 

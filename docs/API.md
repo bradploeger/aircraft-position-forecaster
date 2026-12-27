@@ -13,7 +13,7 @@ curl --compressed "https://ads-b.arkturis.com/v2/point/40.7/-73.9/25"
 > aircraft, or anything where a mistake could hurt someone.
 
 **Contents:** [Quick start](#quick-start) · [How it works](#how-it-works) · [Endpoints](#endpoints) · [Parameters](#parameters) ·
-[Aircraft fields](#aircraft-fields) · [Forecast paths](#forecast-paths) · [Cloud reports](#cloud-reports) · [3D weather radar](#3d-weather-radar) ·
+[Aircraft fields](#aircraft-fields) · [Forecast paths](#forecast-paths) · [MSCLO Traffic](#msclo-traffic) · [Cloud reports](#cloud-reports) · [3D weather radar](#3d-weather-radar) ·
 [3D clouds](#3d-clouds) · [Errors](#errors) ·
 [Limits and good manners](#limits-and-good-manners) · [Privacy](#privacy) · [Data terms](#data-terms) · [Run your own](#run-your-own)
 
@@ -74,6 +74,8 @@ All are `GET` and return JSON. A trailing slash is allowed.
 | `/v2/hex/{hex}` | Aircraft by ICAO 24-bit address. Several: `/v2/hex/a1b2c3,a4d5e6` |
 | `/v2/callsign/{callsign}` | By callsign, such as `DAL1482` |
 | `/v2/reg/{registration}` | By registration, such as `N301DN` |
+| `/v2/traffic/{lat}/{lon}/{nm}`, `/v2/traffic/all` | Fixes, speeds and routes, for working out positions yourself. See [MSCLO Traffic](#msclo-traffic) |
+| `/v2/traffic/routes/{id},{id}` | Those routes (up to 500) |
 | `/v2/clouds/{lat}/{lon}/{nm}` | Airport cloud reports within `nm` (up to 100) of a point. See [Cloud reports](#cloud-reports) |
 | `/v2/storms/{lat}/{lon}/{nm}` | 3D weather radar around a point. See [3D weather radar](#3d-weather-radar) |
 | `/v2/storms/us` | The same for the whole lower 48, in coarser cells |
@@ -174,6 +176,65 @@ With `path=1`, each `forecast` aircraft gets a list of points along its route:
 Each point is `[seconds from now, latitude, longitude, altitude in feet, expected error in nm]`. Points start 30 seconds apart and spread out to
 5 minutes apart, and the list ends early if the flight should land first. To move an aircraft smoothly, start at its `lat`/`lon` at time 0 and draw straight lines
 between points; then you only need to ask again every 10 seconds or so.
+
+## MSCLO Traffic
+
+`/v2/traffic` doesn't say where aircraft are. It says how to work out where they are, at any moment: the last real fix, the speed, and the
+route ahead. Your device does the arithmetic, so motion is smooth at any frame rate and turns happen where the route turns. Ask again every
+15 seconds or so for newer fixes. It has its own format, not adsb.lol's.
+
+[`clients/msclo-traffic.js`](../clients/msclo-traffic.js) does all of this, with no dependencies:
+
+```js
+import { Traffic } from "./msclo-traffic.js";
+const traffic = new Traffic();
+const load = async () => traffic.load(await (await fetch("https://msclo.arkturis.com/v2/traffic/40.7/-73.9/40")).json());
+await load(); setInterval(load, 15000);
+const draw = () => { for (const a of traffic.at(Date.now() / 1000)) plot(a.lat, a.lon, a.alt, a.track, a.kind); requestAnimationFrame(draw); };
+draw();
+```
+
+For another language, port that file and check it against [`tests/traffic_vectors.json`](../tests/traffic_vectors.json), which has worked answers.
+
+The FAA's records and ADS-B's are separate lists, and `links` says which belong together:
+
+```json
+{
+  "generated": 1798035230.9, "max_age_s": 900, "line_max_s": 91.4,
+  "sigma_step_s": 30, "sigma": {"route": [0.2, 0.26]}, "radar_age_s": {"route": 15},
+  "faa": [{"flight": "DAL1482", "t": "A321", "dep": "KLGA", "arr": "KATL", "phase": "route",
+           "fix": [1798035221.0, 40.71, -74.05, 21000, 402, 241, 0, 1200, 35000, 0], "route": "1f0c3b7a99d2", "next": 3, "end": 1798041000.5}],
+  "adsb": [{"id": "a1b2c3-N301DN-A321", "hex": "a1b2c3", "flight": "DAL1482", "r": "N301DN", "t": "A321", "phase": "climb_desc",
+            "fix": [1798035226.4, 40.70502, -74.0644, 21100, 402.5, 241.3, 0.1, 1250, 35000, 0]}],
+  "links": {"a1b2c3": {"flight": "DAL1482", "on": true, "route": "1f0c3b7a99d2", "next": 3, "end": 1798041000.5, "dep": "KLGA", "arr": "KATL", "phase": "route", "sel": 35000}},
+  "routes": {"1f0c3b7a99d2": [[40.7772, -73.8726], [40.6, -74.2]]},
+  "attribution": {"adsb": "Contains data from adsb.lol (ODbL)", "faa": "Derived from FAA SWIM data. Not for navigation."}
+}
+```
+
+- `fix`: time (seconds since 1970), latitude, longitude, altitude (ft), ground speed (kt), track (degrees), acceleration (kt/s), vertical
+  rate (ft/min), altitude it will level off at (or `null`), and 1 if it's on the ground.
+- `route` and `next`: the way ahead is a great circle from the fix to point `next` (counting from 0) of the route, then on to each point after.
+- `end`: when it should have landed. Drop it 2 minutes later. `land`: `[lat, lon, elevation]` of the touchdown when it's lined up with a
+  runway: move it straight from the fix to there, arriving at `end`.
+- `links`: keyed by `hex`. `on` true means it's confirmed on that flight's route; false means it's a match that isn't confirmed, or it's
+  off the route just now. Either way it's one aircraft, so don't draw the flight as well.
+- **No route, or `on` false:** move it in a straight line along its track at its ground speed.
+- **Two fixes for one aircraft:** use the fresher, counting a radar fix as `radar_age_s` seconds older for its phase.
+- **How long to show a fix:** `max_age_s` on a route, `line_max_s` in a straight line.
+- `sigma`: expected error (nm) by phase, one value per `sigma_step_s` of the fix's age.
+
+**Distance along a route** `h` seconds after the fix, in nm, with ground speed `v` and acceleration `a`:
+`(v·h + 60·a·(h − 60·(1 − e^(−h/60)))) / 3600`.
+
+**Routes never change.** A new route gets a new id, so keep the ones you have. With `?routes=0` the answer leaves them out, and you fetch only
+the ones you don't have from `/v2/traffic/routes/`.
+
+**What's in an area:** anything that can have reached it since its last fix or can in the next 2 minutes, so expect aircraft outside your circle
+and drop them after working out where they are.
+
+**Clocks:** positions depend on your clock, and 5 seconds is 0.6 nm for an airliner. To check it, compare it with the answer's `Date` header plus
+`Age`, if there is one.
 
 ## Cloud reports
 

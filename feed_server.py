@@ -21,6 +21,10 @@ Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
   /v2/box/{south}/{north}/{west}/{east} aircraft inside a lat/lon box
   /v2/all                               every aircraft (lower 48)
   /v2/hex/{hex}  /v2/callsign/{cs}  /v2/reg/{reg}
+  /v2/traffic/{lat}/{lon}/{nm}           each aircraft's last fix, speed and route, for the client to work out where it is at
+  /v2/traffic/all                        any moment (docs/API.md, "MSCLO Traffic"; layers.py). FAA and ADS-B records are kept apart.
+                                        ?routes=0 leaves the routes out
+  /v2/traffic/routes/{id,id,...}                those routes. A route never changes, so it can be kept for good
   /v2/clouds/{lat}/{lon}/{nm}           airport cloud reports within nm (max 100) of a point, from the National Weather
                                         Service: {"stations": [{id, lat, lon, elev_ft, t, layers: [[cover, ft above
                                         the airport], ...], vis_sm}]}; no layers = clear.
@@ -94,6 +98,7 @@ STALE_WARN_S = 60           # feed older than this -> "stale": true
 STALE_FAIL_S = 900          # feed older than this -> 503
 CACHE_TTL_S = 1.0           # identical requests within this window share one response
 CACHE_MAX = 4000
+TRACKS_MAX_AGE_S = 10       # how long browsers and proxies may keep a /v2/traffic answer
 ARRIVED_GRACE_S = 120        # keep a flight this long after its forecast arrival, then drop it
 OBSERVED_MAX_S = 120         # aircraft without FAA route data: shown at their last real position this long
 
@@ -207,6 +212,70 @@ class Feed:
         return lerp(self.lat), lerp(self.lon), lerp(self.alt), lerp(self.sig), valid
 
 
+class Tracks:
+    """Loads layers.npz (layers.py) when it changes, and picks out the records that can be in an area. Nothing is moved
+    here: a record is picked by how far the aircraft can have flown from its last fix."""
+    AHEAD_S = 120.0             # include aircraft that could get there in this long, so a client needn't ask often
+    MARGIN = 1.15               # they may speed up
+    ROUTES_KEPT_S = 3600.0      # routes stay available this long after the last flight on them
+
+    def __init__(self, path):
+        self.path, self.mtime, self.gen = path, None, 0.0
+        self.lock = threading.Lock()
+        self.d = None
+        self.routes = {}        # id -> (JSON, when last in use)
+
+    def refresh(self):
+        try:
+            m = os.stat(self.path).st_mtime
+            if m == self.mtime:
+                return
+            with self.lock:
+                if m == self.mtime:
+                    return
+                with np.load(self.path) as z:
+                    d = json.loads(z["text"].tobytes())
+                    d["partner"], d["pos"] = z["partner"], z["pos"]
+                now = time.time()
+                routes = {k: v for k, v in self.routes.items() if now - v[1] <= self.ROUTES_KEPT_S}
+                routes.update((k, (js, now)) for k, js in d["routes"].items())
+                self.routes, self.d, self.gen, self.mtime = routes, d, float(d["head"]["generated"]), m
+        except (OSError, ValueError, KeyError, EOFError):
+            return              # not written yet, or being replaced: try again at the next request
+
+    def pick(self, d, lat, lon, r, now):
+        """Which records can be within r of the point from now until AHEAD_S from now."""
+        p = d["pos"]
+        dst = dist_dir(lat, lon, p[:, 1], p[:, 2])[0]
+        near = dst <= r + 1.0 + p[:, 3] * self.MARGIN * np.maximum(now - p[:, 0] + self.AHEAD_S, 0) / 3600.0
+        n = len(d["faa"])
+        faa, adsb, partner = near[:n].copy(), near[n:].copy(), d["partner"]
+        k = np.nonzero(partner >= 0)[0]                    # an aircraft and its flight always go together
+        both = adsb[k] | faa[partner[k]]
+        adsb[k] = both
+        faa[partner[k[both]]] = True
+        return np.nonzero(faa)[0].tolist(), np.nonzero(adsb)[0].tolist()
+
+    def body(self, area, now, with_routes=True):
+        """The answer, joined from JSON that is already written. area: (lat, lon, nm), or None for everything."""
+        d = self.d
+        if area is None:
+            fi, ai = range(len(d["faa"])), range(len(d["adsb"]))
+        else:
+            fi, ai = self.pick(d, *area, now)
+        head = json.dumps(d["head"], separators=(",", ":"))[:-1]
+        links = ",".join(f'"{d["hex"][i]}":{d["links"][i]}' for i in ai if d["links"][i])
+        out = [head, ',"faa":[', ",".join(d["faa"][i] for i in fi), '],"adsb":[', ",".join(d["adsb"][i] for i in ai), '],"links":{', links, "}"]
+        if with_routes:
+            ids = dict.fromkeys([d["froute"][i] for i in fi if d["froute"][i]] + [d["lroute"][i] for i in ai if d["lroute"][i]])
+            out += [',"routes":{', ",".join(f'"{k}":{d["routes"][k]}' for k in ids), "}"]
+        out += [',"attribution":', json.dumps(TRACKS_CREDIT), "}"]
+        return "".join(out).encode()
+
+
+TRACKS_CREDIT = {"adsb": "Contains data from adsb.lol (ODbL)", "faa": "Derived from FAA SWIM data. Not for navigation."}
+
+
 # ----------------------------------------------------------------------------- geometry
 def dist_dir(lat0, lon0, lat, lon):
     p1, p2 = math.radians(lat0), np.radians(lat)
@@ -285,6 +354,9 @@ ROUTES = [
     (re.compile(rf"^/v2/lat/{NUM}/lon/{NUM}/dist/{NUM}/?$"), "point"),
     (re.compile(rf"^/v2/point/{NUM}/{NUM}/{NUM}/?$"), "point"),
     (re.compile(rf"^/v2/box/{NUM}/{NUM}/{NUM}/{NUM}/?$"), "box"),
+    (re.compile(rf"^/v2/traffic/{NUM}/{NUM}/{NUM}/?$"), "traffic"),
+    (re.compile(r"^/v2/traffic/all/?$"), "traffic"),
+    (re.compile(r"^/v2/traffic/routes/([0-9a-f]{12}(?:,[0-9a-f]{12})*)/?$"), "routes"),
     (re.compile(rf"^/v2/clouds/{NUM}/{NUM}/{NUM}/?$"), "clouds"),
     (re.compile(r"^/v2/clouds/us/?$"), "cloud3d"),
     (re.compile(r"^/v2/clouds/us/frames/?$"), "frames"),
@@ -308,6 +380,8 @@ def request_type(kind, path, m):
     """The type a request is counted as on the status page: the endpoint, never anything in it."""
     if kind == "point":
         return "circle" if path.startswith("/v2/lat/") else "point"
+    if kind == "traffic":
+        return "traffic" if m.groups() else "traffic-all"
     if kind == "cloud3d":
         return "clouds-3d" if m.groups() else "clouds-us"
     if kind == "storms":
@@ -320,6 +394,7 @@ def request_type(kind, path, m):
 class Handler(BaseHTTPRequestHandler):
     server_version = "TrafficFeed/1.0"
     feed: Feed = None
+    tracks: Tracks = None
     demand: DemandRecorder = None
     clouds: Clouds = None
     sat: SatClouds = None
@@ -349,6 +424,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Expose-Headers", "Date, Age")      # so web pages can check their clock (MSCLO Traffic)
         self.send_header("Cache-Control", f"public, max-age={max_age}" if code == 200 else "no-store")
         if gz:
             self.send_header("Content-Encoding", "gzip")
@@ -413,6 +489,8 @@ class Handler(BaseHTTPRequestHandler):
                               {"aircraft": feed.n, "feed_age_s": None if age is None else round(age, 1),
                                "leads": feed.leads.tolist(),
                                "requests_24h": self.counter.doc()["day"] if self.counter else None}, max_age=0)
+        if kind in ("traffic", "routes"):
+            return self._tracks(kind, m, q)
         if kind == "clouds":
             lat, lon, r = (float(x) for x in m.groups())
             if not (-90 <= lat <= 90 and -180 <= lon <= 180) or r <= 0:
@@ -527,6 +605,42 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, body=hit)
 
 
+    def _tracks(self, kind, m, q):
+        tracks = self.tracks
+        if tracks is not None:
+            tracks.refresh()
+        now = time.time()
+        if kind == "routes":
+            ids = dict.fromkeys(m.group(1).split(","))
+            if len(ids) > 500:
+                return self._send(400, {"msg": "ask for up to 500 routes at a time"})
+            have = [(k, tracks.routes[k][0]) for k in ids if k in tracks.routes] if tracks is not None else []
+            body = ('{"routes":{' + ",".join(f'"{k}":{js}' for k, js in have) + "}}").encode()
+            return self._send(200, body=body, max_age=86400 if len(have) == len(ids) else 5)
+        area = None
+        if m.groups():
+            lat, lon, r = (float(x) for x in m.groups())
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180) or r <= 0:
+                return self._send(400, {"msg": "bad coordinates"})
+            area = (round_coord(lat), round_coord(lon), round(min(r, MAX_RADIUS_NM), 1) + ROUND_PAD_NM)    # privacy rounding
+            self._wanted(*area[:2])
+        else:
+            self._wanted_anywhere()
+        if tracks is None or not tracks.gen or now - tracks.gen > STALE_FAIL_S:
+            return self._send(503, {"msg": "tracks unavailable"}, max_age=0)
+        with_routes = q.get("routes", ["1"])[0] not in ("0", "false", "no")
+        ckey = ("traffic", area, with_routes, tracks.mtime)
+        with self.cache_lock:
+            hit = self.cache.get(ckey)
+        if hit is None:
+            hit = tracks.body(area, now, with_routes)
+            with self.cache_lock:
+                if len(self.cache) > CACHE_MAX:
+                    self.cache.clear()
+                self.cache[ckey] = hit
+        # Unlike a position, a fix is as good 10 s later, so caches in between may keep this a while
+        return self._send(200, body=hit, max_age=TRACKS_MAX_AGE_S)
+
     def _status(self, kind, feed):
         if kind == "statuscss":
             return self._text(status.CSS, "text/css; charset=utf-8", 3600)
@@ -589,6 +703,7 @@ def main():
                     "feed.json; whichever of the two is newer is read)")
     ap.add_argument("--host", default="127.0.0.1", help="bind address (keep 127.0.0.1 behind nginx)")
     ap.add_argument("--port", type=int, default=8090)
+    ap.add_argument("--layers", default=None, help="MSCLO Traffic feed written by adsb_forecaster.py (default: layers.npz beside the feed file)")
     ap.add_argument("--demand", default=None,
                     help="where to write the demand file for adsb_forecaster.py (default: demand.json beside the "
                          "feed file; empty string = don't record demand)")
@@ -602,6 +717,7 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     Handler.feed = Feed(args.feed)
     Handler.feed.refresh()
+    Handler.tracks = Tracks(args.layers or os.path.join(os.path.dirname(os.path.abspath(args.feed)), "layers.npz"))
     dpath = os.path.join(os.path.dirname(os.path.abspath(args.feed)), "demand.json") if args.demand is None else args.demand
     if dpath:
         Handler.demand = DemandRecorder(dpath)

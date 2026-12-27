@@ -29,4 +29,5 @@ venv/
 .idea/
 *.zip
 feed.npz
+layers.npz
 *.tmp

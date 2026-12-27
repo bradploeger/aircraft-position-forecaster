@@ -8,6 +8,8 @@ through `https://ads-b.arkturis.com`.
 |---|---|
 | `adsb_forecaster.py` | Polls the whole lower 48 from adsb.lol in one request, evenly through the day (250 NM circles as a fallback), tracks every aircraft, forecasts paths from FAA route data, detects landings, filters LADD aircraft, writes `feed.npz` (numpy arrays) every 5 s |
 | `swim_ingest.py` | FAA SWIM (SCDS) ingest: SFDPS and TFMS flight plans, routes, assigned altitudes and radar positions; NASR fix/airway lookup |
+| `layers.py` | MSCLO Traffic (`/v2/traffic`): FAA flights and ADS-B aircraft as two separate layers, and the matching that puts ADS-B aircraft on their flight plan routes |
+| `clients/msclo-traffic.js` | Reference client for MSCLO Traffic: works out every position on the viewer's device |
 | `ladd.py` | Drops aircraft on the FAA's LADD list from the FAA data as it arrives, with a log. Run it on its own to see the figures |
 | `status.py` | The status page for the forecaster and MSCLO, served by `feed_server.py` at `/status` |
 | `circles.py` | The 21 query circles, the 19 hub terminal areas, and the demand file shared by the other two |
@@ -212,6 +214,32 @@ MSCLO_S3_SECRET_KEY=...
 ```
 
 The key needs read and write access to the bucket. The server turns on CORS for the bucket when it starts.
+
+## MSCLO Traffic
+
+`/v2/traffic` sends each aircraft's last fix, speed and route, and the viewer works out where it is, as with the elements of an orbit
+([API guide](docs/API.md#msclo-traffic)). `layers.py` writes `layers.npz` every 10 s (`--layers`, empty = off). It keeps the FAA's data
+and adsb.lol's apart until the end:
+
+| | From | Holds |
+|---|---|---|
+| `FaaLayer` | SWIM only, after the LADD filter | Newest radar fix and the flight plan route ahead |
+| `AdsbLayer` | adsb.lol only | Newest ADS-B fix. Never a route, airport or anything else from the FAA |
+| `Links` | Both | Which aircraft flies which plan. Sent as a table of its own |
+
+**Matching.** A plan is a candidate if it has the aircraft's ICAO address or callsign. For an aircraft that sends no callsign, it's the
+plan whose radar fix is within 1.5 NM, 500 ft, 20° and 40 kt of it, if there's exactly one. Then every fix votes. An ADS-B fix agrees when
+it's within 8 NM of the route and 45° of its course; a radar fix agrees when it's within 3 NM and 30° of the ADS-B aircraft. Three in a row
+put the aircraft on its route, and three against end the match. A fix that's off the route is moved in a straight line until the next one.
+Privacy (PIA) addresses are never matched by position, since that would show who they are.
+
+**Everything else** is a straight line at the last ground speed, shown only as long as an `observed` aircraft is.
+
+**LADD aircraft** never get an FAA route, and are left out unless `SHOW_LISTED_AIRCRAFT=1` ([below](#ladd-aircraft)). Then they're added
+from `AdsbOnly` after the matching, as straight lines.
+
+Measured with 7,000 made-up aircraft, 4,500 of them on routes: 0.18 s to write, against 0.07 s for `feed.npz`; 2 ms to put together an
+answer for 250 NM, against 25 ms for `/v2/point?path=1`; and 7 ms for the client to place all 7,000.
 
 ## Status page
 

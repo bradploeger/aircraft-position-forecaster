@@ -746,6 +746,8 @@ class RoutePath:
     lons: np.ndarray
     cum: np.ndarray            # cumulative distance (NM) from the aircraft position
     mode: str                  # "on_route" or "direct"
+    geo: object = None         # the whole route (RouteGeometry) ...
+    nxt: int = 0               # ... and the index in it of the next point ahead: this path is the aircraft, then route[nxt:]
 
 
 # Vectorised great-circle helpers: the same formulas as gc_dist, gc_brg, cross_along and gc_interp above.
@@ -779,9 +781,10 @@ def gc_interp_v(lat1, lon1, lat2, lon2, f):
 
 class RouteGeometry:
     """A route's waypoints as arrays, with each leg's length and starting course (radians)."""
-    __slots__ = ("lat", "lon", "leg", "t12")
+    __slots__ = ("lat", "lon", "leg", "t12", "rid", "js")
 
     def __init__(self, pts):
+        self.rid = self.js = None                          # its name and JSON in the MSCLO Traffic feed (layers.py)
         self.lat = np.array([p[0] for p in pts], float)
         self.lon = np.array([p[1] for p in pts], float)
         if len(pts) >= 2:
@@ -857,7 +860,7 @@ def _choose_path(lat, lon, trk, wpts, g, d13, at, xt, ok):
     # distance to the next waypoint, then the route's own (cached) leg lengths
     d0 = d13[nxt] * EARTH_NM if nxt < len(d13) else float(gc_dist_v(lat, lon, g.lat[nxt], g.lon[nxt]))
     cum = np.concatenate(([0.0], np.cumsum(np.concatenate(([d0], g.leg[nxt:])))))
-    return RoutePath(lats, lons, cum, mode)
+    return RoutePath(lats, lons, cum, mode, g, nxt)
 
 
 def along_path(path: RoutePath, dist_nm):

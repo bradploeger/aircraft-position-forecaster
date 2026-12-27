@@ -80,6 +80,34 @@ paths:
         - {$ref: '#/components/parameters/path'}
         - {$ref: '#/components/parameters/lead'}
       responses: *traffic
+  /v2/traffic/{lat}/{lon}/{nm}:
+    get:
+      operationId: getTrafficNearPoint
+      summary: "MSCLO Traffic: fixes, speeds and routes near a point, for the client to work out positions (see the API guide)"
+      parameters:
+        - {$ref: '#/components/parameters/lat'}
+        - {$ref: '#/components/parameters/lon'}
+        - {name: nm, in: path, required: true, description: Radius in nautical miles. More than 250 is treated as 250., schema: {type: number, exclusiveMinimum: true, minimum: 0}}
+        - &routes {name: routes, in: query, description: 0 leaves the routes out, schema: {type: string, enum: ['0', '1'], default: '1'}}
+      responses: &tracks
+        '200': {description: "faa, adsb, links, routes and what's needed to use them", content: {application/json: {schema: {type: object}}}}
+        '400': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /v2/traffic/all:
+    get:
+      operationId: getTrafficAll
+      summary: "MSCLO Traffic: every aircraft"
+      parameters: [*routes]
+      responses: *tracks
+  /v2/traffic/routes/{ids}:
+    get:
+      operationId: getTrafficRoutes
+      summary: Routes by id. A route never changes
+      parameters:
+        - {name: ids, in: path, required: true, description: Up to 500 separated by commas, schema: {type: string, pattern: '^[0-9a-f]{12}(,[0-9a-f]{12})*$'}}
+      responses:
+        '200': {description: "routes: id to a list of [lat, lon]. Unknown ids are left out", content: {application/json: {schema: {type: object}}}}
+        '400': {$ref: '#/components/responses/Error'}
   /v2/storms/{lat}/{lon}/{nm}:
     get:
       summary: 3D weather radar around a point (binary; see the API guide)

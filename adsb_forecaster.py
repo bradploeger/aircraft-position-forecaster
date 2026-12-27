@@ -49,6 +49,8 @@ Files
                          (reloaded at startup to resume tracking; written every STATE_SAVE_EVERY_S)
   public_positions.json  LADD aircraft removed, no internal state (written every STATE_SAVE_EVERY_S;
                          live traffic is served from feed.npz by feed_server.py)
+  layers.npz             the MSCLO Traffic feed: FAA and ADS-B fixes, kept apart, with the routes and the matches between
+                         them (written every LAYERS_EVERY_S; see layers.py)
   aircraft_info.json     per-aircraft details keyed by ICAO hex (identity only once unseen for an hour)
   aircraft_db.sqlite     type / registration / LADD flag per airframe (downloaded, refreshed weekly)
   swim_plans.json        flight plan cache (written by swim_ingest.py)
@@ -65,13 +67,14 @@ ADSBLOL_DAILY_BUDGET to the key's daily quota. If the key is rejected, ADSBLOL_F
 ADSBLOL_FALLBACK_BUDGET) is used if set, then no key at all.
 """
 from __future__ import annotations
-import os, io, re, csv, gzip, json, math, time, random, sqlite3, logging, argparse, threading, urllib.request, urllib.error
+import os, io, re, sys, csv, gzip, json, math, time, random, sqlite3, logging, argparse, threading, urllib.request, urllib.error
 from collections import deque
 from dataclasses import dataclass, replace
 import numpy as np
 
 from circles import HUB_CENTERS, TERMINAL_RADIUS_NM, CIRCLES, LAYOUT, read_demand
 from ladd import LaddGate
+import layers as layers_mod
 
 try:
     import swim_ingest as swim_mod
@@ -149,6 +152,7 @@ INFO_LIVE_S = 3600.0           # aircraft unseen this long keep their identity d
 INFO_MAX_AGE_S = 30 * 86400.0  # ... and unseen this long are forgotten
 STATE_SAVE_EVERY_S = 30.0      # positions.json / public_positions.json (resume state, not read live)
 FEED_EVERY_S = 5.0             # how often feed.npz (for feed_server.py) is rewritten
+LAYERS_EVERY_S = 10.0          # ... and layers.npz (MSCLO Traffic): fixes, which don't age like positions do
 FEED_LEADS = (0, 30, 60, 120, 180, 300, 450, 600, 750, 900, 1200, 1500, 1800)   # forecast path points (s after 'generated')
 RADIUS_NM = 250
 MAX_STALE_S = 15 * 60
@@ -1154,6 +1158,8 @@ class Forecaster:
         self.runways = runways or Runways(swim.cfg["nasr_dir"] if swim is not None else "nasr")
         self.adsb_only = None if isinstance(self, AdsbOnly) else AdsbOnly(clock)     # the listed aircraft
         self.show_listed = SHOW_LISTED         # publish them, from ADS-B alone
+        self.layers = None if isinstance(self, AdsbOnly) else layers_mod.Layers(self, sys.modules[__name__])    # the MSCLO Traffic feed
+        self.layers_path = ""                  # where to write it, set at startup
         self.query_jitter_nm = QUERY_JITTER_NM
         self.time_jitter = TIME_JITTER
 
@@ -1488,6 +1494,8 @@ class Forecaster:
         self._strip_listed()                               # those only now known to be listed
         for a in listed:
             self.info.db.pop(a["hex"], None)
+            if self.layers is not None:
+                self.layers.adsb.drop(a["hex"])
         for a in others:
             self.adsb_only.tracks.pop(a.get("hex"), None)  # no longer listed
         self.adsb_only.ingest(Candidate("listed", 0.0, 0.0), {"now": t_now * 1000, "ac": listed}, now)
@@ -1662,6 +1670,8 @@ class Forecaster:
         new = 0
         to_learn = []
         updated = []
+        if self.layers is not None:
+            self.layers.adsb.add(ac, t_now)
         for a in ac:
             hx = a.get("hex")
             if hx:
@@ -2309,7 +2319,7 @@ class Forecaster:
     def _loop(self, out_path, lead_s, info_path, public_path, feed_path="feed.npz", status_path="status.json"):
         next_t = self.clock()
         last_info_save = last_log = self.clock()
-        last_feed = last_state = last_status = 0.0
+        last_feed = last_state = last_status = last_layers = last_layers_error = 0.0
         while True:
             self.step()
             now = self.clock()
@@ -2323,6 +2333,14 @@ class Forecaster:
                 self._write(status_path, self.status_doc(now)); last_status = now
             if feed_path and now - last_feed >= FEED_EVERY_S:
                 self.write_feed(feed_path, now); last_feed = now
+            if self.layers_path and now - last_layers >= LAYERS_EVERY_S:
+                last_layers = now
+                try:
+                    self.layers.write(self.layers_path, now)
+                except Exception:                          # it's new: a fault in it mustn't stop the main feed
+                    if now - last_layers_error >= 600:
+                        last_layers_error = now
+                        logging.exception("MSCLO Traffic feed failed")
             if now - last_info_save >= INFO_SAVE_EVERY_S:
                 self.info.trim(now)
                 self.adsb_only.info.trim(now)
@@ -2389,6 +2407,7 @@ if __name__ == "__main__":
     ap.add_argument("--out", default="positions.json", help="internal state + estimates (used to resume)")
     ap.add_argument("--public", default="public_positions.json", help="LADD-filtered output for public use")
     ap.add_argument("--feed", default="feed.npz", help="traffic feed read by feed_server.py (.npz; a .json name writes the old JSON feed)")
+    ap.add_argument("--layers", default="layers.npz", help="MSCLO Traffic feed read by feed_server.py (see layers.py); empty string = none")
     ap.add_argument("--status", default="status.json",
                     help="status for feed_server.py's /status page, written every minute; empty string = none")
     ap.add_argument("--info", default="aircraft_info.json", help="per-aircraft details file (keyed by hex)")
@@ -2427,6 +2446,7 @@ if __name__ == "__main__":
     elif swim_mod is None:
         logging.warning("swim_ingest.py not found: SWIM features disabled")
     fc = Forecaster(swim=swim, min_interval=args.min_interval, gate=gate)
+    fc.layers_path = args.layers
     fc.query_jitter_nm, fc.time_jitter = max(0.0, args.jitter_nm), max(0.0, args.time_jitter)
     fc.budget.limit, fc.demand_path = max(0, args.daily_budget), args.demand
     fc.use_box, fc.box_every_s = not args.no_box, max(0.0, args.box_every)

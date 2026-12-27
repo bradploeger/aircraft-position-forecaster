@@ -546,10 +546,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"msg": "bad coordinates"})
             # Rounded like every other location, and not counted as demand
             import point
-            doc = point.report(round_coord(lat), round_coord(lon), self.clouds, self.maps, self.cloud3d, self.storms, self.aloft, self.forecast)
+            doc = point.report(round_coord(lat), round_coord(lon), self.clouds, self.maps, self.cloud3d, self.storms, self.aloft, self.forecast, self.rainfall)
             if doc is None:
                 return self._send(404, {"msg": "outside the lower 48"})
-            if len(doc["missing"]) == 5:
+            if not any(k in doc for k in ("surface", "sky", "radar", "aloft", "forecast", "rainfall")):
                 return self._send(503, {"msg": "no weather yet", "loading": bool(doc["loading"])}, max_age=0)
             return self._send(200, doc, max_age=5 if doc["loading"] else 60)
         if kind == "maps":

@@ -10,6 +10,7 @@ Nothing is downloaded for a request. The newest pictures this server already has
              the nearest station's when there's one close by
   radar      storms.py: the strongest echo at each height straight up from the point
   aloft      aloft.py: wind and temperature at seven heights, from the GFS model
+  rainfall   rainfall.py: rain and melted snow over the last 24 hours, from radar corrected with gauges
   forecast   forecast.py: the next two days at the ground, every 3 hours, from the GFS model. The rest is all now
 
 Everything here is an estimate between places that were measured, and can be wrong: every answer says so in "notice".
@@ -342,7 +343,7 @@ def summary(doc):
     return ". ".join(out) + "." if out else ""
 
 
-def report(lat, lon, clouds=None, surface_maps=None, cloud3d=None, storms=None, aloft=None, forecast=None, now=None):
+def report(lat, lon, clouds=None, surface_maps=None, cloud3d=None, storms=None, aloft=None, forecast=None, rainfall=None, now=None):
     """The report for an already rounded point, or None outside the lower 48's grid."""
     now = time.time() if now is None else now
     g = maps.FINE
@@ -358,6 +359,7 @@ def report(lat, lon, clouds=None, surface_maps=None, cloud3d=None, storms=None, 
     parts["radar"] = radar(lat, lon, scan, ground, (parts["surface"] or {}).get("temp_f")) if scan is not None else None
     parts["aloft"] = winds(lat, lon, aloft.gz, ground) if aloft is not None and aloft.gz is not None else None
     parts["forecast"] = forecast.at(lat, lon, ground, now, cover_ahead(lat, lon, vol, ground, moving, now) if vol is not None and moving is not None and moving.dy is not None else None) if forecast is not None and forecast.steps else None
+    parts["rainfall"] = rainfall.at(lat, lon) if rainfall is not None else None      # never "loading": a new hour can take many minutes
     if surface_maps is not None and not surface_maps.gz:
         loading.append("surface")
     if cloud3d is not None and vol is None and not cloud3d.error:

@@ -35,6 +35,10 @@ def distance(mi):
     return {"mi": mi, "km": round(mi * 1.609344, 2), "nmi": round(mi * 0.868976, 2)}
 
 
+def rain(inches):
+    return {"in": inches, "mm": round(inches * 25.4, 1)}
+
+
 def height(ft):
     return {"ft": ft, "m": round(ft * 0.3048)}
 
@@ -78,7 +82,10 @@ def categories(doc):
     if radar:
         put("precip", "surface", {"kind": radar["precip"], "dbz": radar["dbz"]})
         put("precip", "alt", up(radar["profile"], lambda p: {"dbz": p["dbz"]}))
-    put("precip", "forecast", ahead(lambda h: {"kind": h["precip"], "in": h["precip_in"], "mm": round(h["precip_in"] * 25.4, 1)}))
+    put("precip", "forecast", ahead(lambda h: {"kind": h["precip"], **rain(h["precip_in"])}))
+    if doc.get("rainfall"):
+        r = doc["rainfall"]
+        put("rainfall", "surface", {**rain(r["rain_24h_in"]), "hours": 24, "mostly_snow": r["mostly_snow"]})
     for part, ft in (("ground_msl", doc.get("elev_ft")), ("ceiling_agl", sky.get("ceiling_ft_agl")), ("pressure_altitude", s.get("pressure_altitude_ft")),
                      ("density_altitude", s.get("density_altitude_ft")), ("density_altitude_dry", s.get("density_altitude_dry_ft"))):
         if ft is not None:

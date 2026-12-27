@@ -39,5 +39,11 @@ def test_grouped_by_category_and_height():
     assert "feels_like" not in c
 
 
+def test_rainfall():
+    got = {"rain_24h_in": 0.42, "radar_24h_in": 0.37, "mostly_snow": False, "from": 0, "time": 86400}
+    assert units.categories({**DOC, "rainfall": got})["rainfall"] == {"surface": {"in": 0.42, "mm": 10.7, "hours": 24, "mostly_snow": False}}
+    assert "rainfall" not in units.categories(DOC)
+
+
 def test_nothing_known():
     assert units.categories({"elev_ft": None}) == {}

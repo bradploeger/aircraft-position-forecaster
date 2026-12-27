@@ -12,7 +12,8 @@ Radar: 24 hourly totals from NOAA's MRMS radar mosaic, radar only (no gauges in 
 of all behind mountains and far from a radar. False downpours that sit still beside a radar are taken out (add_up()).
 
 Gauges: NOAA's MADIS hydrology feed, about 8,000 river, dam, fire-weather, flood-warning and highway gauges in the lower
-48 whose networks share their readings with the National Weather Service. Most report a counter that only goes up, so a gauge's 24 hours
+48 whose networks share their readings with the National Weather Service. About 1,800 are USGS stations, 70% of the rain
+gauges USGS had reporting there on 27 December 2026. Most report a counter that only goes up, so a gauge's 24 hours
 is the counter now less the counter a day ago (day_totals()).
 
 Correction, at every cell, from the gauges nearest to it (correct()):

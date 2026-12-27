@@ -18,7 +18,7 @@ is the counter now less the counter a day ago (day_totals()).
 
 Correction, at every cell, from the gauges nearest to it (correct()):
   1. the radar total times how much the gauges around caught per inch the radar saw there, nearer gauges counting more;
-  2. plus what each of the nearest gauges still differs from that, spread by distance.
+  2. plus what each of the nearest gauges still differs from that, spread by distance, and more of it where it rained more.
 So far from any gauge it's the radar as it was, and at a gauge it nearly matches the gauge.
 
 Bad gauges (good_gauges()): some are clogged, stuck, or frozen, and read too little, a few read far too much. Each
@@ -27,8 +27,8 @@ gauges aren't heated, and only catch it when it melts, maybe days later. A gauge
 snow is left out, and where most of it fell as snow the answer goes only halfway to the gauges.
 
 NOAA's climate reference stations (USCRN) are in the feed too. They're left out, to keep them as a fair test of the
-result (tools/score_rain.py). The settings below were chosen on 4-14 December 2026 only, all but CLUTTER_*, which was
-added after 15-25 December had been scored and left those scores as they were.
+result (tools/score_rain.py). The settings below were chosen on 4-14 December 2026 and on every Wednesday from 3 June to
+26 August 2026, all but CLUTTER_*, which was added after 15-25 December had been scored. Score other days.
 
 Everything is mm inside; the maps are in inches of water. The binary format is the one in maps.py, except that rain needs
 fine steps when it's light and big ones when it's heavy: the header's "values" lists what each byte means.
@@ -41,6 +41,7 @@ import numpy as np
 
 import maps
 from maps import Grid, NOTICE, _d2
+from memory import BUILD
 
 try:
     from PIL import Image
@@ -68,17 +69,18 @@ MIN_GAUGES = 1000            # fewer than this and there's no corrected map
 
 CLUTTER_TIMES, CLUTTER_MM, CLUTTER_HOURS = 4, 1.0, 8      # add_up()
 
-RATIO_KM = 60.0              # step 1: gauges count by exp(-(distance / RATIO_KM)^2) ...
-RATIO_PRIOR_MM = 30.0        # ... leaning on the radar being right, as if this much rain had shown it
+RATIO_KM = 100.0             # step 1: gauges count by exp(-(distance / RATIO_KM)^2) ...
+RATIO_PRIOR_MM = 100.0       # ... leaning on the radar being right, as if this much rain had shown it
 RATIO_LIMITS = (0.2, 5.0)
 RATIO_NEAREST = 30
 SPREAD_KM = 5.0              # step 2: by 1 / (distance^2 + SPREAD_KM^2) ...
 SPREAD_NEAREST = 12
-SPREAD_PRIOR = 0.0005        # ... leaning on no difference
+SPREAD_PRIOR = 0.002         # ... leaning on no difference
+SPREAD_MM = 2.0              # differences are taken relative to the square root of the rain there plus this
 REACH_KM = 250.0
 SNOW_SHARE = 0.3             # more of the total than this fell as snow: treated as snow
 SNOW_TRUST = 0.5             # ... and the correction goes this far
-OFF_LOW, OFF_HIGH, OFF_SNOW = (1.0, 0.3), (1.6, 0.3), (1.6, 0.6)     # good_gauges(): (at least, share), in square roots of mm
+OFF_LOW, OFF_HIGH, OFF_SNOW = (1.3, 0.3), (2.0, 0.4), (1.6, 0.6)     # good_gauges(): (at least, share), in square roots of mm
 
 
 # ---- radar
@@ -364,14 +366,16 @@ class Correction:
         self.left = np.empty(len(lat))                          # what's left over after the ratio of the other gauges around
         for b in _blocks(lat, lon, 2.0):
             d2, k = _nearest(lat[b], lon[b], lat, lon, RATIO_NEAREST, itself=b)
-            self.left[b] = gauge[b] - _ratio(d2, gauge[k], radar[k]) * radar[b]
+            first = _ratio(d2, gauge[k], radar[k]) * radar[b]
+            self.left[b] = (gauge[b] - first) / np.sqrt(first + SPREAD_MM)
 
     def at(self, lat, lon, radar, itself=None):
         """Corrected mm at points close together where radar has `radar` mm."""
         d2, k = _nearest(lat, lon, self.lat, self.lon, RATIO_NEAREST, itself)
         first = _ratio(d2, self.gauge[k], self.radar[k]) * radar
         w = 1 / (d2[:, :SPREAD_NEAREST] + SPREAD_KM ** 2)
-        return np.maximum(first + (w * self.left[k[:, :SPREAD_NEAREST]]).sum(axis=1) / (w.sum(axis=1) + SPREAD_PRIOR), 0)
+        left = (w * self.left[k[:, :SPREAD_NEAREST]]).sum(axis=1) / (w.sum(axis=1) + SPREAD_PRIOR)
+        return np.maximum(first + np.sqrt(first + SPREAD_MM) * left, 0)
 
 
 def good_gauges(lat, lon, gauge, radar, snow, rounds=3):
@@ -478,7 +482,8 @@ class Rainfall:
             flag = self._get(mosaic_url("PrecipFlag", hour))
         except urllib.error.HTTPError:
             flag = None
-        return radar_hour(rain, flag)
+        with BUILD:
+            return radar_hour(rain, flag)
 
     def _gauges(self, hour):
         return gauge_hour(self._get(f"{MADIS}/{datetime.fromtimestamp(hour, timezone.utc):%Y%m%d_%H}00.gz"), hour)
@@ -506,12 +511,14 @@ class Rainfall:
         lat, lon, mm = day_totals([self.gauges.get(h) for h in span])
         if len(mm) < MIN_GAUGES:
             return False
-        total, snow = add_up(hours)
-        fixed, self.used, self.dropped = correct(total, snow, lat, lon, mm)
-        self._mm = tuple(a.astype(np.float16) for a in (fixed, total, snow))
-        for name, v, n in (("rain-24h", fixed, (self.used, self.dropped)), ("rain-24h-radar", total, (0, 0))):
-            self.gz[name] = gzip.compress(pack(v, end, *n, hours=len(hours)), 6)
-            if self.publisher:
+        with BUILD:
+            total, snow = add_up(hours)
+            fixed, self.used, self.dropped = correct(total, snow, lat, lon, mm)
+            self._mm = tuple(a.astype(np.float16) for a in (fixed, total, snow))
+            for name, v, n in (("rain-24h", fixed, (self.used, self.dropped)), ("rain-24h-radar", total, (0, 0))):
+                self.gz[name] = gzip.compress(pack(v, end, *n, hours=len(hours)), 6)
+        if self.publisher:
+            for name in self.gz:
                 self.publisher.map(name, self.gz[name])
         self.when, self.built = end, time.time()
         return True

@@ -55,7 +55,7 @@ new set of forecasts every 5 seconds, and each answer is worked out for the mome
 | `type` | What the position is |
 |---|---|
 | `forecast` | An aircraft with an FAA route. Its position is moved along that route to now (or to `lead` seconds from now). |
-| `observed` | Any other aircraft. Its position is the last one actually reported, up to 2 minutes ago, and `seen_pos` says how old it is. It is never guessed forward. |
+| `observed` | Any other aircraft. Its position is the last one actually reported, and `seen_pos` says how old it is. It is never guessed forward. It is listed until the report is `observed_max_s` old (in each answer): 105% of the current time between the forecaster's adsb.lol queries, so it stays listed until the next query refreshes it (2 minutes when the forecaster isn't polling the whole country). |
 
 **Coverage depends on demand.** adsb.lol allows a limited number of queries a day, so the forecaster only asks while someone has requested
 traffic in the last 15 minutes. Every traffic request counts, yours included. Each query normally covers the whole lower 48; if it falls back to
@@ -120,7 +120,7 @@ This made-up example shows both kinds (`/v2/point/40.7/-73.9/40`):
       "gs": 98.0, "track": 15.0, "baro_rate": 0, "seen_pos": 11.3, "seen": 11.3, "dst": 11.28, "dir": 53.2
     }
   ],
-  "msg": "No error", "now": 1798035230907, "total": 2, "ctime": 1798035230907, "ptime": 2, "feed_age_s": 0.3,
+  "msg": "No error", "now": 1798035230907, "total": 2, "ctime": 1798035230907, "ptime": 2, "feed_age_s": 0.3, "observed_max_s": 91.4,
   "attribution": "Contains data from adsb.lol (ODbL). ..."
 }
 ```
@@ -159,6 +159,7 @@ Around the list:
 | `now`, `ctime` | When the answer was made, in milliseconds since 1970 (UTC) |
 | `ptime` | Milliseconds it took |
 | `feed_age_s` | Age of the forecasts behind it. Normally under 10 |
+| `observed_max_s` | How old an `observed` aircraft's report can be and still be listed: 105% of the current time between the forecaster's adsb.lol queries (120 when it isn't polling the whole country) |
 | `stale` | `true` when they're over a minute old. Otherwise left out |
 | `attribution` | Credit to pass on. See [Data terms](#data-terms) |
 

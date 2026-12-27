@@ -197,10 +197,18 @@ class Feed:
             self.observed_max = float(doc.get("observed_max", OBSERVED_MAX_S))
             self.by_hex, self.by_call, self.by_reg = by_hex, by_call, by_reg
 
-    def at(self, dt):
-        """Interpolated (lat, lon, alt, sigma, valid) for every aircraft dt seconds after 'generated'."""
+    def at(self, elapsed, lead=0.0):
+        """Interpolated (lat, lon, alt, sigma, valid) for every aircraft, lead seconds after now, which is elapsed seconds
+        after 'generated'. How old a report may be is judged now: looking ahead doesn't make it any older."""
         lv = self.leads
-        dt = float(min(max(dt, lv[0]), lv[-1]))
+        ahead = elapsed + lead
+        age = self.age + elapsed
+        moving = (age <= self.max_stale) & (ahead <= self.arrive + ARRIVED_GRACE_S)
+        if ahead > self.path_max:                         # past the forecast paths: only what the age limit always allowed
+            moving &= self.age + ahead <= self.max_stale
+        still = (age <= min(self.observed_max, self.max_stale)) & (elapsed <= self.arrive + ARRIVED_GRACE_S)
+        valid = np.where(self.fc, moving, still)
+        dt = float(min(max(ahead, lv[0]), lv[-1]))
         j = int(np.clip(np.searchsorted(lv, dt, side="right") - 1, 0, len(lv) - 2)) if len(lv) > 1 else 0
         if len(lv) == 1:
             f = 0.0
@@ -209,8 +217,6 @@ class Feed:
             a, b = j, j + 1
             f = (dt - lv[a]) / (lv[b] - lv[a])
         lerp = lambda X: X[:, a] + (X[:, b] - X[:, a]) * f
-        valid = (self.age + dt <= self.max_stale) & (dt <= self.arrive + ARRIVED_GRACE_S)
-        valid &= self.fc | (self.age + dt <= self.observed_max)
         return lerp(self.lat), lerp(self.lon), lerp(self.alt), lerp(self.sig), valid
 
 
@@ -299,7 +305,7 @@ def build(feed: Feed, sel, lead, want_path, center=None):
     t0 = time.time()
     with feed.lock:
         dt = t0 - feed.gen + lead
-        lat, lon, alt, sig, valid = feed.at(dt)
+        lat, lon, alt, sig, valid = feed.at(t0 - feed.gen, lead)
         mask = valid & sel(lat, lon)
         idx = np.nonzero(mask)[0]
         if center is not None and len(idx):

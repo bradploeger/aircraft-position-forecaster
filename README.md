@@ -9,6 +9,8 @@ through `https://msclo.arkturis.com`. The old address, `https://ads-b.arkturis.c
 | File | What it does |
 |---|---|
 | `adsb_forecaster.py` | Polls the whole lower 48 from adsb.lol in one request, evenly through the day (250 NM circles as a fallback), tracks every aircraft, forecasts paths from FAA route data, detects landings, filters LADD aircraft, writes `feed.npz` (numpy arrays) every 5 s |
+| `adsbitalia.py` | A second source of ADS-B positions, [ADSBItalia](https://adsbitalia.it), off unless switched on ([below](#adsbitalia)) |
+| `tools/check_adsbitalia.py` | Shows what ADSBItalia sends and how much of the US it covers, next to our own feed |
 | `swim_ingest.py` | FAA SWIM (SCDS) ingest: SFDPS and TFMS flight plans, routes, assigned altitudes and radar positions; NASR fix/airway lookup |
 | `layers.py` | MSCLO Traffic (`/v2/traffic`): FAA flights and ADS-B aircraft as two separate layers, and the matching that puts ADS-B aircraft on their flight plan routes |
 | `clients/msclo-traffic.js` | Reference client for MSCLO Traffic: works out every position on the viewer's device |
@@ -67,6 +69,30 @@ hour. Each key's queries are counted separately. So with a feeder key as the mai
     ADSBLOL_API_KEY=<feeder key>
     ADSBLOL_DAILY_BUDGET=7200
     ADSBLOL_FALLBACK_KEY=<1,000-a-day key>
+
+## ADSBItalia
+
+[ADSBItalia](https://adsbitalia.it/data-access/) can be used beside adsb.lol. In `/etc/adsb-forecaster.env`:
+
+    ADSBITALIA=1
+    ADSBITALIA_API_KEY=<key>
+    ADSBITALIA_INTERVAL_S=10
+
+It answers one 250 NM circle per request, so the forecaster asks about the circles people are looking at, in turn, one
+every `ADSBITALIA_INTERVAL_S` seconds (10 if not set, at least 1). With all 21 being viewed that's each one every 3.5 minutes.
+Nobody looking means no requests.
+
+- Its aircraft pass the same LADD split as adsb.lol's, and count as ADS-B, never as FAA data.
+- adsb.lol's 20 s rule and daily quota aren't affected. Fresher positions do lower the age sum, so adsb.lol's queries move to
+  where they help more.
+- If it fails, the forecaster waits 1 minute, then up to 15, or an hour if the key is refused, and carries on with adsb.lol alone.
+  Without `ADSBITALIA=1` it's never contacted.
+- While it's on, every `attribution` in the traffic answers credits it, and `/status` shows its requests.
+
+Before switching it on, see what it sends and how much of the US it covers. This takes about a minute, and prints counts only,
+never the key or a position:
+
+    sudo python3 -B tools/check_adsbitalia.py --env /etc/adsb-forecaster.env
 
 ## Feeding adsb.lol from another address
 
@@ -385,7 +411,8 @@ fixes at least a minute old).
 
 ## Data terms
 
-adsb.lol data is ODbL (share-alike, attribution). FAA SWIM data may be redistributed in derived form but not
+adsb.lol data is ODbL (share-alike, attribution). ADSBItalia data is CC BY-NC-SA 4.0 (attribution, non-commercial, share-alike).
+ADSBItalia approved this project knowing that its map and API are public. FAA SWIM data may be redistributed in derived form but not
 described as FAA data, isn't for operational (NAS-impacting) use, and requires honouring the LADD list.
 
 ## Query circles

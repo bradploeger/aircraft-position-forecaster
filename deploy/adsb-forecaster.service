@@ -10,6 +10,7 @@ ExecStart=/opt/adsb-forecaster/venv/bin/python adsb_forecaster.py
 Restart=always
 RestartSec=10
 # adsb.lol key and its daily quota (ADSBLOL_API_KEY, ADSBLOL_DAILY_BUDGET); kept out of git, chmod 600
+# Optional second source: ADSBITALIA=1, ADSBITALIA_API_KEY, ADSBITALIA_INTERVAL_S
 EnvironmentFile=-/etc/adsb-forecaster.env
 
 [Install]

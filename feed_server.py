@@ -247,6 +247,7 @@ class Tracks:
                 with np.load(self.path) as z:
                     d = json.loads(z["text"].tobytes())
                     d["partner"], d["pos"] = z["partner"], z["pos"]
+                d["credit"] = {**TRACKS_CREDIT, "adsb": d["head"].pop("adsb_credit", TRACKS_CREDIT["adsb"])}
                 now = time.time()
                 routes = {k: v for k, v in self.routes.items() if now - v[1] <= self.ROUTES_KEPT_S}
                 routes.update((k, (js, now)) for k, js in d["routes"].items())
@@ -280,7 +281,7 @@ class Tracks:
         if with_routes:
             ids = dict.fromkeys([d["froute"][i] for i in fi if d["froute"][i]] + [d["lroute"][i] for i in ai if d["lroute"][i]])
             out += [',"routes":{', ",".join(f'"{k}":{d["routes"][k]}' for k in ids), "}"]
-        out += [',"attribution":', json.dumps(TRACKS_CREDIT), "}"]
+        out += [',"attribution":', json.dumps(d["credit"]), "}"]
         return "".join(out).encode()
 
 

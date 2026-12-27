@@ -1500,10 +1500,12 @@ class Forecaster:
                 continue
             if tr.src == "swim" or gate.listed(tr.hex, callsign=tr.flight):    # the next ADS-B report starts it afresh
                 del self.tracks[key]                                           # in adsb_only
+                gate.late += gate.open and (tr.src == "swim" or tr.route is not None)
             elif tr.route is not None or tr.dep or tr.arr:
                 tr.route, tr.dep, tr.arr = None, "", ""
                 tr.phase = classify(tr)
                 tr.__dict__.pop("_feed", None)
+                gate.late += gate.open
         self.to_learn = [(a, b) for a, b in self.to_learn if gate.open and not gate.faa_listed(b.hex, b.flight)]
 
     def _split(self, ac, t_now, now):
@@ -1524,8 +1526,17 @@ class Forecaster:
         return others
 
     def listed_with_faa_data(self) -> int:
-        """Listed aircraft on this side, which has FAA data: 0 unless something is wrong. For the hourly check in
-        ladd_log.jsonl."""
+        """Listed aircraft still on this side, which has FAA data, after _strip_listed: 0 unless something is wrong. For
+        the hourly check in ladd_log.jsonl. Looks again if another turned out to be listed meanwhile: FAA messages
+        keep arriving on their own threads."""
+        for _ in range(5):
+            self._strip_listed()
+            n = self._count_listed()
+            if not n or self.gate.version == self.gate_version:
+                break
+        return n
+
+    def _count_listed(self) -> int:
         n = sum(1 for tr in self.tracks.values() if self.gate.listed(tr.hex, callsign=tr.flight) or (
             (tr.src == "swim" or tr.route is not None or tr.dep or tr.arr) and self.gate.faa_listed(tr.hex, tr.flight)))
         return n + (self.swim.store.listed_count() if self.swim is not None else 0)
@@ -1552,6 +1563,8 @@ class Forecaster:
         """The track's flight plan, or None; fills in the assigned altitude."""
         if self.swim is None or swim_mod is None:
             return None
+        if self.gate is not None and self.gate.faa_listed(tr.hex, tr.flight):
+            return None        # it uses a listed aircraft's call sign, so it may be that aircraft under another address
         fp = self.swim.plan_for(None if tr.hex.startswith("~") else tr.hex, tr.flight)
         if fp is None:
             return None
@@ -1792,6 +1805,7 @@ class Forecaster:
 
     # -- reporting
     def snapshot(self, now, lead_s: float = 0.0):
+        self._strip_listed()                               # any that turned out to be listed since the last look
         trs = list(self.tracks.values())
         if not trs:
             return []
@@ -1851,6 +1865,7 @@ class Forecaster:
     def feed_data(self, now):
         """The public traffic feed. The two sides meet here and nowhere else: this side, which has FAA data and no
         listed aircraft, then, only if show_listed is on, the listed ones from adsb_only."""
+        self._strip_listed()                               # any that turned out to be listed since the last look
         omax = self.observed_max_s(now)
         meta, P, S = self._feed_arrays(now, omax)
         if self.show_listed:

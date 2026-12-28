@@ -87,7 +87,8 @@ Nobody looking means no requests.
   where they help more.
 - If it fails, the forecaster waits 1 minute, then up to 15, or an hour if the key is refused, and carries on with adsb.lol alone.
   Without `ADSBITALIA=1` it's never contacted.
-- While it's on, every `attribution` in the traffic answers credits it, and `/status` shows its requests.
+- While it's on, every `attribution` in the traffic answers credits it, and `/status` shows its requests and how many
+  aircraft it adds now: those it reported in the last 5 minutes that weren't in adsb.lol's last answer. LADD aircraft aren't counted.
 
 Before switching it on, see what it sends and how much of the US it covers. This takes about a minute, and prints counts only,
 never the key or a position:

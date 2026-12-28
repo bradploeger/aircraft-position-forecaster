@@ -175,6 +175,8 @@ EARTH_NM = 3440.065
 # Whether aircraft on the FAA's LADD list are published, from ADS-B data that never touched FAA data (AdsbOnly). Off
 # unless the FAA has said that's allowed.
 SHOW_LISTED = os.environ.get("SHOW_LISTED_AIRCRAFT", "").lower() in ("1", "true", "yes")
+ITALIA_ADDED_S = 300.0         # aircraft count as added by ADSBItalia this long after its report; it takes 3.5 minutes to
+                               # go round all the circles
 STATUS_EVERY_S = 60.0          # status.json
 COUNT_EVERY_S = 300.0          # aircraft counts kept for the status page: one every 5 minutes ...
 STATUS_KEEP_S = 86400.0        # ... and queries and counts for this long
@@ -1169,6 +1171,7 @@ class Forecaster:
         self.request_log = ""                  # file that keeps it across restarts, set by run()
         self.italia = italia                   # adsbitalia.Source or None
         self.italia_new = 0                    # aircraft it showed us that weren't tracked, since the last log line
+        self.italia_fix: dict[str, float] = {} # aircraft -> the time of its fix, where ADSBItalia gave us the newest
         self.demand_path = DEMAND_PATH         # "" = poll everywhere, as before demand weighting
         self.demand: dict = {}
         self._demand_warned = False
@@ -2226,12 +2229,29 @@ class Forecaster:
             try:                                           # a Candidate of its own: the circles' timing is adsb.lol's
                 n, new = self.ingest(Candidate(name, *CIRCLES[name]), data, now)
                 self.italia_new += new
+                for a in data["ac"]:                       # listed aircraft aren't in self.tracks, so never counted
+                    tr = self.tracks.get(a["hex"])
+                    if tr is not None and tr.src == "adsb" and adsbitalia.usable(a) and abs(data["now"] / 1000 - a["seen_pos"] - tr.t) < 0.01:
+                        self.italia_fix[a["hex"]] = tr.t
                 logging.debug("ADSBItalia %-4s: %4d ac, %3d new", name, n, new)
             except Exception:
                 logging.exception("ADSBItalia: answer not used")
         if src.due(now):
             self.refresh_demand(now)
             src.start({k: c for k, c in CIRCLES.items() if not self.demand_path or k in self.demand}, now)
+
+    def italia_added(self, now):
+        """Aircraft over the lower 48 whose newest fix, at most ITALIA_ADDED_S old, is ADSBItalia's and that weren't in
+        adsb.lol's last answer. None when there is no whole-country answer to compare with."""
+        for hx, t in list(self.italia_fix.items()):
+            tr = self.tracks.get(hx)
+            if tr is None or tr.t != t or now - t > ITALIA_ADDED_S:
+                del self.italia_fix[hx]
+        if not self.box_mode(now) or self.box_last is None:
+            return None
+        s, n, w, e = BOX
+        return sum(1 for hx in self.italia_fix if hx not in self.box_seen
+                   and s <= self.tracks[hx].lat <= n and w <= self.tracks[hx].lon <= e)
 
     def credit(self) -> str:
         """Where the ADS-B positions come from, for everything published."""
@@ -2331,7 +2351,7 @@ class Forecaster:
                 "position_age_s": round(self.age_sum / len(self.box_seen), 1) if box and self.box_seen else None,
                 "watched": bool(self.demand) or not self.demand_path or self.must_send(now),
             },
-            **({"adsbitalia": self.italia.status(now)} if self.italia is not None else {}),
+            **({"adsbitalia": {**self.italia.status(now), "added": self.italia_added(now)}} if self.italia is not None else {}),
             "error_model": err,
             "error_dropped": self.err.dropped,
             "ab": {k: {"route_nm": round(math.sqrt(r), 3), "dr_nm": round(math.sqrt(d), 3), "n": n,

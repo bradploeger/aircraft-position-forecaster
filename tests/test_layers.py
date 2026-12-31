@@ -1,11 +1,12 @@
 """MSCLO Traffic: FAA and ADS-B kept apart, matched to flight plans, and worked out by the client. No network."""
 import json, math, os, shutil, subprocess, sys, tempfile, time, unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
 import numpy as np
 import adsb_forecaster as af
-import feed_server, swim_ingest
+import feed_server, layers, swim_ingest
 from test_ladd import Base, HX, LISTED, NOW, OTHER
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -45,8 +46,15 @@ class World(Base):
     def data(self):
         self.L.update(self.t)
         d = self.L.data(self.t)
-        return {"faa": {json.loads(x)["flight"]: json.loads(x) for x in d["faa"]}, "adsb": {json.loads(x)["hex"]: json.loads(x) for x in d["adsb"]},
-                "links": {h: json.loads(x) for h, x in zip(d["hex"], d["links"]) if x}, "routes": d["routes"], "raw": d}
+        name = self.names()                                # the tests know who is who; what is published doesn't say
+        faa, adsb = [json.loads(x) for x in d["faa"]], [json.loads(x) for x in d["adsb"]]
+        return {"faa": {name[x["id"]]: x for x in faa}, "adsb": {name[x["id"]]: x for x in adsb},
+                "links": {name[h]: json.loads(x) for h, x in zip(d["hex"], d["links"]) if x}, "routes": d["routes"], "raw": d}
+
+    def names(self):
+        a, side = self.fc.anon, self.fc.adsb_only
+        return {**{layers.faa_id(self.fc, cs): cs for cs in self.L.faa.fixes}, **{a.id(u): h for h, u in self.L.adsb.ids.items()},
+                **{a.id(u): h for h, u in side.uids.items()}}
 
     def lon(self, k):
         return -100.5 + k * 400 * 20 / 3600 / (60 * math.cos(math.radians(40)))      # 400 kt, 20 s apart
@@ -129,7 +137,12 @@ class Apart(World):
         return d
 
     def test_neither_layer_changes_with_the_other(self):
-        both, faa, adsb = self.fly(1, 1), self.fly(1, 0), self.fly(0, 1)
+        salt = os.urandom(32)
+        runs = []
+        for k in ((1, 1), (1, 0), (0, 1)):
+            with mock.patch("anon.os.urandom", lambda n: salt[:n]):      # the same ids each time, to compare
+                runs.append(self.fly(*k))
+        both, faa, adsb = runs
         self.assertEqual(json.dumps(both["faa"]), json.dumps(faa["faa"]))
         self.assertEqual(json.dumps(both["adsb"]), json.dumps(adsb["adsb"]))
         self.assertTrue(both["links"]["abc001"]["on"])
@@ -149,12 +162,14 @@ class Apart(World):
     def test_listed_aircraft_are_straight_lines_when_switched_on(self):
         rows = []
         for faa in (1, 0):
-            self.fly(faa, 1)
+            with mock.patch("anon.os.urandom", lambda n: b"s" * n):
+                self.fly(faa, 1)
             self.fc.show_listed = True
             d = self.data()
             rows.append(json.dumps(d["adsb"][HX[LISTED]]))
             self.assertNotIn(HX[LISTED], d["links"])
-            self.assertNotIn("ladd", rows[-1])
+            for word in ("ladd", "flight", LISTED, HX[LISTED]):
+                self.assertNotIn(word, rows[-1])
         self.assertEqual(*rows)                            # the same with FAA data or without
 
     def test_listed_later(self):
@@ -182,7 +197,7 @@ class Server(World):
         tr = feed_server.Tracks(self.path("layers.npz")); tr.refresh()
         now = self.t + 1
         near, everything = json.loads(tr.body((40.0, -100.4, 30), now)), json.loads(tr.body(None, now))
-        self.assertEqual(([a["hex"] for a in near["adsb"]], len(near["faa"]), len(near["routes"])), (["abc001"], 1, 1))
+        self.assertEqual(([self.names()[a["id"]] for a in near["adsb"]], len(near["faa"]), len(near["routes"])), (["abc001"], 1, 1))
         self.assertEqual(len(everything["adsb"]), 2)
         self.assertNotIn("routes", json.loads(tr.body(None, now, False)))
         # picked before it gets there: 400 kt covers 13 NM in the two minutes ahead
@@ -223,7 +238,6 @@ def vectors():
         if n % 8 == 0:
             tr.land, tr.end = (round(tr.lat + 0.1, 5), tr.lon, 600.0), NOW + 200
         trs.append((tr, pts))
-    import layers
     lat, lon, alt = fc.report_leads([t for t, _ in trs], NOW, leads)
     for i, (tr, pts) in enumerate(trs):
         cases.append({"fix": layers.fix_list(tr), "route": [[p[0], p[1]] for p in pts], "next": tr.route.nxt,
@@ -259,12 +273,12 @@ class Client(World):
             self.L.write(self.path("layers.npz"), self.t)
         tr = feed_server.Tracks(self.path("layers.npz")); tr.refresh()
         doc = json.loads(tr.body(None, self.t))
-        run = lambda doc, t: {a["flight"]: a for a in node("const t=new T.Traffic();t.load(d.doc);console.log(JSON.stringify(t.at(d.t)))", {"doc": doc, "t": t})}
+        run = lambda doc, t: {a.get("flight") or "private": a for a in node("const t=new T.Traffic();t.load(d.doc);console.log(JSON.stringify(t.at(d.t)))", {"doc": doc, "t": t})}
         got = run(doc, self.t + 30)
         self.assertEqual({k: (a["kind"], a["source"]) for k, a in got.items()},
-                         {"DAL1": ("route", "adsb"), "UAL2": ("route", "radar"), "N1ABC": ("line", "adsb")})
+                         {"DAL1": ("route", "adsb"), "UAL2": ("route", "radar"), "private": ("line", "adsb")})
         self.assertAlmostEqual(got["DAL1"]["lon"], self.lon(4.5), delta=0.002)
-        self.assertAlmostEqual(got["N1ABC"]["lon"], -90 + 1 / (60 * math.cos(math.radians(35))), delta=0.001)     # 120 kt for 30 s = 1 NM
+        self.assertAlmostEqual(got["private"]["lon"], -90 + 1 / (60 * math.cos(math.radians(35))), delta=0.001)     # 120 kt for 30 s = 1 NM
         self.assertEqual(set(run(doc, self.t + 600)), {"DAL1", "UAL2"})      # a straight line isn't trusted for long
         # a newer radar fix takes over once ADS-B is old enough
         self.t += 60

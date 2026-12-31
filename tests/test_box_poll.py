@@ -130,7 +130,7 @@ class BoxPoll(unittest.TestCase):
         self.clock.t = t0 + 200
         head, _, _ = self.fc.feed_data(self.clock())
         self.assertEqual(head["observed_max"], 315.0)
-        self.assertEqual({a["hex"] for a in head["aircraft"]}, {"a1", "a2", "a3"})
+        self.assertEqual({a["id"] for a in head["aircraft"]}, {self.fc.anon.id(self.fc.uids[h]) for h in ("a1", "a2", "a3")})
         self.clock.t = t0 + 400                                 # the next query is late: kept a little past it
         self.assertAlmostEqual(self.fc.observed_max_s(self.clock()), 420.0)
         self.fc.use_box = False                                 # circles: the fixed 2 minutes

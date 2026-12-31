@@ -12,6 +12,7 @@ through `https://msclo.arkturis.com`. The old address, `https://ads-b.arkturis.c
 | `adsbitalia.py` | A second source of ADS-B positions, [ADSBItalia](https://adsbitalia.it), off unless switched on ([below](#adsbitalia)) |
 | `tools/check_adsbitalia.py` | Shows what ADSBItalia sends and how much of the US it covers, next to our own feed |
 | `swim_ingest.py` | FAA SWIM (SCDS) ingest: SFDPS and TFMS flight plans, routes, assigned altitudes and radar positions; NASR fix/airway lookup |
+| `anon.py` | The public aircraft ids: a hash with a secret salt that changes at 4 am Eastern every day ([below](#who-an-aircraft-is)) |
 | `layers.py` | MSCLO Traffic (`/v2/traffic`): FAA flights and ADS-B aircraft as two separate layers, and the matching that puts ADS-B aircraft on their flight plan routes |
 | `clients/msclo-traffic.js` | Reference client for MSCLO Traffic: works out every position on the viewer's device |
 | `acars.py` | Reads the routes aircraft send over ACARS and VDL2 (used by the replay tool so far, not live) |
@@ -19,7 +20,7 @@ through `https://msclo.arkturis.com`. The old address, `https://ads-b.arkturis.c
 | `ladd.py` | Drops aircraft on the FAA's LADD list from the FAA data as it arrives, with a log. Run it on its own to see the figures |
 | `status.py` | The status page for the forecaster and MSCLO, served by `feed_server.py` at `/status` |
 | `circles.py` | The 21 query circles, the 19 hub terminal areas, and the demand file shared by the other two |
-| `feed_server.py` | HTTP API over `feed.npz`, in the adsb.lol v2 format (`/v2/point/...`, `/v2/box/...`, `/v2/all`, `/v2/hex/...`, `/health`; `?path=1`, `?lead=`) |
+| `feed_server.py` | HTTP API over `feed.npz`, in the adsb.lol v2 format (`/v2/point/...`, `/v2/box/...`, `/v2/all`, `/v2/id/...`, `/health`; `?path=1`, `?lead=`) |
 | `clouds.py` | Airport cloud reports from the National Weather Service, for SkyTag's "above clouds" check. Run it on its own to test the download |
 | `satclouds.py` | Live cloud cover by height band from the GOES-East satellite, added to the cloud reports. Needs h5py. Run it on its own to test the download |
 | `storms.py` | 3D weather radar from the National Weather Service's MRMS mosaic, for the website's 3D views. Run it on its own to test the download |
@@ -182,7 +183,7 @@ claim keeps the address: first the one broadcasting it on ADS-B, then one whose 
 registration, then one whose flight plan has that airframe's type. The other is tracked by callsign, without the
 address and the registration that came with it. If the address is on the LADD list, both stay hidden.
 
-Every aircraft has an `id` made of its ICAO address, registration and type (`a1b2c3-N301DN-A321`). Registration and
+Inside the forecaster, every aircraft has an `id` made of its ICAO address, registration and type (`a1b2c3-N301DN-A321`). Registration and
 type are mostly looked up by address, so they can't separate two aircraft by themselves: the check above does.
 
 ### ADS-B positions that can't be right
@@ -217,7 +218,7 @@ When polling circles, the forecaster only polls where someone is looking:
 
 - `feed_server.py` notes the circle each `/v2/point` or `/v2/box` request falls in (for a request inside a hub's
   40 NM terminal area, the circle that holds that whole area; otherwise the circle centred nearest it) and writes
-  `demand.json`. `/v2/all` and hex/callsign/registration lookups have no location, so each counts a
+  `demand.json`. `/v2/all` and id/callsign lookups have no location, so each counts a
   little toward every circle.
 - `adsb_forecaster.py` never polls a circle with no request in the last 15 minutes, however stale its
   traffic. Among the rest it picks the biggest uncertainty reduction, weighted by how much each circle is
@@ -364,6 +365,26 @@ Request coordinates are rounded to 0.1° and nothing writes an access log, so no
 0.1° is stored. `demand.json` holds only circle names and times. LADD aircraft are kept apart and left out of every public output ([below](#ladd-aircraft)).
 Cloud reports and radar are downloaded for the whole country at once, so the weather service can't tell where anyone is looking.
 
+### Who an aircraft is
+
+Nothing that's published has a registration, an ICAO address, an owner or a private aircraft's call sign in it, so MSCLO can't be used to look
+up an aircraft or build a history of one. `anon.py` has the rules:
+
+- **`id`** is a hash (BLAKE2b, 16 hex digits) of the internal identifier and a random 256-bit salt. A new salt is made at 4 am Eastern every day and
+  overwrites the old one, so ids from two days can't be matched and an old one can't be traced back. `hex` holds the same value, because
+  clients written for adsb.lol's format skip aircraft without it.
+- The salt is in `id_salt.json`, readable by the forecaster's user only, so ids survive a restart. **Never publish it or back it up:** with it, ids
+  can be traced by trying every aircraft. Delete it and restart to change the ids at once.
+- **`flight`** is only given when it's airline-style (`DAL1482`), and never for LADD aircraft. **`squawk`** is only given for 7500, 7600 and 7700.
+- **`t`** and `desc`, the type, are always given.
+- `/v2/callsign/` finds only call signs that are published, and `/v2/reg/` answers 410.
+- `feed_server.py` won't serve a `feed.npz` or `layers.npz` written by an older forecaster, so restart `adsb-forecaster` first when updating.
+
+What this doesn't stop: following an aircraft on the map while it flies, including through 4 am, since its position is continuous; following one id through
+the day; and matching a position against another tracker that does name aircraft. A rare type can also give an aircraft away.
+
+`positions.json` and `aircraft_info.json` do name aircraft. They're the forecaster's own working files, and aren't served.
+
 ## LADD aircraft
 
 Aircraft on the FAA's LADD list (do not display) are dropped from the FAA data as it arrives, before anything about them is
@@ -393,7 +414,7 @@ identical. The two sides meet in `Forecaster.feed_data`, when the feed is writte
 an aircraft is on, and one adsb.lol request serves both sides (there's one quota), so its timing depends on all traffic.
 
 **Listed aircraft aren't published.** `SHOW_LISTED_AIRCRAFT=1` in `/etc/adsb-forecaster.env` would add them to the public feed, from
-the ADS-B side alone. Leave it off unless the FAA has confirmed that's allowed. They'd be shown where they were last seen, for up to 2
+the ADS-B side alone, with an anonymous id and no call sign ([above](#who-an-aircraft-is)). Leave it off unless the FAA has confirmed that's allowed. They'd be shown where they were last seen, for up to 2
 minutes, like every aircraft without an FAA route. Straight-line forecasts from ADS-B alone are less accurate: 10.6 NM off
 on average (RMS) against 6.1 NM along the route at altitude, and 16.2 against 7.6 NM near airports (live, December 2026,
 fixes at least a minute old).

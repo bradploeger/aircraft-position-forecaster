@@ -19,7 +19,7 @@ class Lead(unittest.TestCase):
         P, S = np.zeros((n, L, 3)), np.zeros((n, L))
         P[:, :, 0] = 40 + np.where(fc[:, None], np.array(leads) / 1000.0, 0)
         P[:, :, 1] = -90
-        head = {"generated": time.time() - feed_age, "leads": leads, "max_stale": af.MAX_STALE_S, "path_max": path_max,
+        head = {"anonymous": True, "generated": time.time() - feed_age, "leads": leads, "max_stale": af.MAX_STALE_S, "path_max": path_max,
                 "observed_max": 21.0, "aircraft": [{"id": f, "flight": f, "phase": "cruise", "route": True} for f in aircraft]}
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "feed.npz")

@@ -117,7 +117,7 @@ class Shared(unittest.TestCase):
         self.radar("WJA2963", HOUSTON, actype="B38M")
         ids = {r["flight"]: (r["id"], r["hex"], r["reg"]) for r in self.fc.snapshot(self.t)}
         self.assertEqual(ids, {"WJA2903": ("c01cb7-CFKWS-B38M", HX, "C-FKWS"), "WJA2963": ("~WJA2963-?-B38M", None, None)})
-        self.assertEqual({m["id"] for m in self.fc.feed_data(self.t)[0]["aircraft"]}, {v[0] for v in ids.values()})
+        self.assertEqual({m["id"] for m in self.fc.feed_data(self.t)[0]["aircraft"]}, {self.fc.anon.id(v[0]) for v in ids.values()})
 
     def test_identifier_stays_when_details_arrive_later(self):
         self.fc.db = DB()

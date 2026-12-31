@@ -297,6 +297,10 @@ class InTheForecaster(Base):
         self.assertEqual(self.f.store.by_call, {})
 
     # -- the two sides
+    def ids(self):
+        """public id -> ICAO address, on both sides"""
+        return {s.anon.id(u): k for s in (self.fc, self.fc.adsb_only) for k, u in s.uids.items()}
+
     def fly(self, faa, show=True):
         """Ten minutes of a listed and an ordinary aircraft on ADS-B, with FAA data or without; returns both feeds."""
         self.setUp()
@@ -316,7 +320,11 @@ class InTheForecaster(Base):
         """The clean room: everything known about them is the same to the last digit, with FAA data or without."""
         results = []
         for faa in (True, False):
-            feed = {a["flight"]: a for a in self.fly(faa)}
+            feed = self.fly(faa)
+            feed = {self.ids()[a.pop("id")]: a for a in feed}
+            feed = {"EJA1": feed[HX[LISTED]], "DAL1": feed[HX[OTHER]]}
+            for a in feed.values():
+                del a["hex"]                               # the id again: each run has its own salt
             side = self.fc.adsb_only
             side._learn([])
             results.append((repr(side.tracks), repr(side.info.db), json.dumps(side.err.to_json()), json.dumps(feed["EJA1"]),
@@ -338,11 +346,14 @@ class InTheForecaster(Base):
     def test_listed_aircraft_are_published_only_when_switched_on(self):
         self.assertFalse(af.SHOW_LISTED)
         for show in (False, True):
-            feed = {a["hex"]: a for a in self.fly(True, show)}
+            feed = self.fly(True, show)
+            feed = {self.ids()[a["id"]]: a for a in feed}
             self.assertEqual(set(feed), {HX[OTHER]} | ({HX[LISTED]} if show else set()))
             doc = self.fc.public_doc(self.t, 0.0, self.fc.snapshot(self.t))
-            self.assertEqual({a["hex"] for a in doc["aircraft"]}, set(feed))
-            self.assertNotIn("ladd", json.dumps([doc, feed]))
+            self.assertEqual({self.ids()[a["id"]] for a in doc["aircraft"]}, set(feed))
+            text = json.dumps([doc, list(feed.values())])
+            for word in ("ladd", LISTED, OTHER, HX[LISTED], HX[OTHER], "EJA1"):
+                self.assertNotIn(word, text)
         self.assertEqual((feed[HX[LISTED]]["fc"], feed[HX[LISTED]]["dep"], feed[HX[LISTED]]["p"][0][1]), (False, None, -99.1))
 
     def test_no_way_in_for_faa_data(self):

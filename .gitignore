@@ -23,6 +23,9 @@ IndustryLADD*
 ladd_log.jsonl
 ladd_stats.json
 
+# The secret behind the public ids
+id_salt.json
+
 __pycache__/
 .venv/
 venv/

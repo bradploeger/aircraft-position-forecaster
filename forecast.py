@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-The next two days at the ground for the lower 48, from NOAA's GFS weather model, for the point report (point.py).
+The next two days at the ground for the lower 48 and the 200 miles past its borders (area.py), from NOAA's GFS weather model, for the point report (point.py).
 
 Each GFS run (every 6 hours, out about 4 hours after its start time) is read every 3 hours out to AHEAD_H hours past now:
 temperature, wind and gusts, how much of the sky is cloudy, and the rain or snow falling. Like the winds aloft (aloft.py)

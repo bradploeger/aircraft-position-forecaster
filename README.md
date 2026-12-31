@@ -20,6 +20,7 @@ through `https://msclo.arkturis.com`. The old address, `https://ads-b.arkturis.c
 | `status.py` | The status page for the forecaster and MSCLO, served by `feed_server.py` at `/status` |
 | `circles.py` | The 21 query circles, the 19 hub terminal areas, and the demand file shared by the other two |
 | `feed_server.py` | HTTP API over `feed.npz`, in the adsb.lol v2 format (`/v2/point/...`, `/v2/box/...`, `/v2/all`, `/v2/hex/...`, `/health`; `?path=1`, `?lead=`) |
+| `area.py` | The area the weather covers: the lower 48 and at least 200 miles into Canada and Mexico. The aircraft still stop at the lower 48 |
 | `clouds.py` | Airport cloud reports from the National Weather Service, for SkyTag's "above clouds" check. Run it on its own to test the download |
 | `satclouds.py` | Live cloud cover by height band from the GOES-East satellite, added to the cloud reports. Needs h5py. Run it on its own to test the download |
 | `storms.py` | 3D weather radar from the National Weather Service's MRMS mosaic, for the website's 3D views. Run it on its own to test the download |
@@ -230,6 +231,25 @@ When polling circles, the forecaster only polls where someone is looking:
 `/v2/clouds` and `/v2/storms` requests don't count.
 
 Both services must share a working directory (or pass matching `--demand` paths).
+
+## Past the borders
+
+The weather covers a box from 22.5 to 52.5 N and 129.5 to 62.5 W (`area.py`), so all the land within 200 miles of the lower 48. Checked on
+30 December 2026, over the land in those 200 miles:
+
+| | Canada | Mexico |
+|---|---|---|
+| Temperature, wind, dew point | everywhere but 0.3% | everywhere but 16%: no airport reports within 100 miles |
+| Pressure, visibility | everywhere but 4% | everywhere but 16% |
+| Clouds from satellites | everywhere but 1%, near 51 N in Ontario | everywhere |
+| Radar | nearly everywhere: Canada's radars are in the mosaic | only near the border |
+| Forecast, winds aloft | everywhere | everywhere |
+
+A part that isn't there is left out of the point report and named in `missing`. That includes the radar: no radar isn't the same as no rain.
+Many of Canada's stations report only temperature, dew point and wind. At 41 Canadian airports held back that evening (`tools/score_point.py`) the
+temperature was 1.9 F off on average, against 2.1 F at 468 in the US. There were only 3 to test in Mexico. The 24-hour rainfall has about 35
+gauges in Canada, all told, so past the border it's nearly radar alone: at 38 Canadian volunteers' gauges on 26-28 December it was
+0.15 inch off on average, against 0.10 at 2,414 in the US.
 
 ## 3D weather radar
 

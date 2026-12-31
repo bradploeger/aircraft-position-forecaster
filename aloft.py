@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Winds and temperatures aloft for the lower 48, from NOAA's GFS weather model.
+Winds and temperatures aloft for the lower 48 and the 200 miles past its borders (area.py), from NOAA's GFS weather model.
 
 The National Weather Service's winds-aloft tables were discontinued with the NAM model in 2026, so this reads the
 GFS instead: NOAA publishes each run (every 6 hours, about 4 hours after its start time) to a public bucket on AWS.
@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
+from area import EAST, NORTH, SOUTH, WEST
 from memory import BUILD
 
 try:
@@ -34,7 +35,7 @@ except Exception:           # not installed, or its library is missing
 BASE = "https://noaa-gfs-bdp-pds.s3.amazonaws.com"
 USER_AGENT = "arkturis-forecaster/1"
 LEVELS_MB = (925, 850, 700, 500, 300, 250, 200)
-NORTH, SOUTH, WEST, EAST, STEP = 50.0, 24.0, -125.0, -66.0, 0.25
+STEP = 0.25
 EVERY_S, RETRY_S = 1800, 300
 KT_PER_MS = 1.943844
 ATTRIBUTION = "NOAA/NCEP GFS (NOAA Open Data Dissemination on AWS)"
@@ -82,7 +83,7 @@ def wanted(idx_text):
 
 
 def decode(msg):
-    """A GFS 0.25 degree GRIB2 field cropped to the lower 48: (ny, nx) float, north row first."""
+    """A GFS 0.25 degree GRIB2 field cropped to the area covered (area.py): (ny, nx) float, north row first."""
     with BUILD:
         return _decode(msg)
 

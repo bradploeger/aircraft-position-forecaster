@@ -3,7 +3,7 @@
 Live cloud cover from the GOES-East satellite, for SkyTag's "above clouds" check.
 
 NOAA's Cloud Cover Layers product (ABI-L2-CCLC) gives the share of the sky covered by cloud in five height bands above
-sea level, over the lower 48, in cells about 10 km across, every 5 minutes, day and night. Airport reports are up to an
+sea level, over the lower 48 and the 200 miles past its borders, in cells about 10 km across, every 5 minutes, day and night. Airport reports are up to an
 hour old and only describe the sky over the airport; this shows where cloud is right now, everywhere. It's built from
 cloud tops, so it says which band the cloud is in but not where its base is: airport reports still give that.
 
@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64, io, logging, math, re, threading, time, urllib.request
 from datetime import datetime, timedelta, timezone
 import numpy as np
+import area
 from memory import BUILD
 
 try:
@@ -29,7 +30,7 @@ RETRY_S = 60
 MAX_AGE_S = 15 * 60          # an older scan isn't served as current
 MAX_BYTES = 8_000_000
 BANDS_FT = [0, 5000, 10000, 18000, 24000]    # bottom of each band, feet above sea level; the last goes to the top of the sky
-BOX = (23.0, 51.0, -127.5, -64.0)            # south, north, west, east: the same area as the traffic feed
+BOX = area.SOUTH, area.NORTH, area.WEST, area.EAST
 STEP = 0.1                   # degrees
 NONE = 255                   # no reading for this cell
 ATTRIBUTION = "NOAA GOES-East ABI Cloud Cover Layers"

@@ -27,7 +27,7 @@ import gzip, json, math, struct, time
 
 import numpy as np
 
-import maps, units
+import area, maps, units
 
 KM_FT = 3280.84
 STATION_MAX_NM = maps.GAP_KM / 1.852    # the nearest station's report is used out to here, as in the visibility map
@@ -278,8 +278,11 @@ def precip_kind(temp_f):
 
 
 def radar(lat, lon, scan, ground, temp_f=None):
-    """The strongest echo at each height within the 0.1 degree cell the point was rounded to."""
+    """The strongest echo at each height within the 0.1 degree cell the point was rounded to, or None where no radar reaches,
+    since that isn't the same as no rain."""
     from storms import LEVELS
+    if not scan.reaches(lat, lon):
+        return None
     half = 0.05
     j0, j1 = (round((scan.north - lat + s * half) / scan.step) for s in (-1, 1))
     i0, i1 = (round((lon - scan.west + s * half) / scan.step) for s in (-1, 1))
@@ -344,10 +347,9 @@ def summary(doc):
 
 
 def report(lat, lon, clouds=None, surface_maps=None, cloud3d=None, storms=None, aloft=None, forecast=None, rainfall=None, now=None):
-    """The report for an already rounded point, or None outside the lower 48's grid."""
+    """The report for an already rounded point, or None outside the area covered (area.py)."""
     now = time.time() if now is None else now
-    g = maps.FINE
-    if not (g.south <= lat <= g.north and g.west <= lon <= g.east):
+    if not area.inside(lat, lon):
         return None
     ground = ground_ft(lat, lon, surface_maps)
     vol = cloud3d.current() if cloud3d is not None else None        # asking keeps their downloads going

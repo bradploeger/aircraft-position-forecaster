@@ -10,13 +10,15 @@ from __future__ import annotations
 import csv, gzip, io, logging, math, re, threading, time, urllib.error, urllib.request
 from datetime import datetime
 
+import area
+
 URL = "https://aviationweather.gov/data/cache/metars.cache.csv.gz"
 USER_AGENT = "arkturis-forecaster/1"
 EVERY_S = 300                # the file is rebuilt every minute; stations report about once an hour, or when weather changes
 RETRY_S = 60
 MAX_AGE_S = 100 * 60         # an older report says little about the sky now
 MAX_BYTES = 60_000_000
-BOX = (23.0, 51.0, -127.5, -64.0)    # south, north, west, east: the same area as the traffic feed
+BOX = area.STATIONS         # south, north, west, east
 MAX_RADIUS_NM = 100
 
 _LAYER = re.compile(r"^(FEW|SCT|BKN|OVC|VV)(\d{3})(?:CB|TCU|///)?$")

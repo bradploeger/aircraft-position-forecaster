@@ -2,14 +2,15 @@
 """
 How good is the point report (point.py)? Scores it live against measurements that didn't go into it.
 
-  python3 tools/score_point.py [--stations other.csv] [--no-sky]
+  python3 tools/score_point.py [--stations other.csv] [--no-sky] [--no-model]
 
 1. Airports held back. One airport in five (picked by a hash of its name, so always the same ones) is taken out of the
    airport reports, every product is rebuilt without them, and the report at each is compared with what it measured.
    The same reports read "whatever the nearest remaining airport says" as a baseline to beat. The held-back airports
    are never seen by the build, but they're the same kind of station as the ones that are, on similar sites.
+   Canada and Mexico are also scored on their own: there are fewer airports there, and the models were made in the US.
    Visibility is the nearest station's by design, so there it only shows how far that can be trusted.
-2. Rain and snow. Radar against the weather those airports reported: the radar mosaic doesn't use airport weather.
+2. Rain and snow, with those: radar against the weather they reported. The radar mosaic doesn't use airport weather.
 3. Winds aloft against pilots' and airliners' reports (AIREPs and PIREPs) made since the model run started. The model
    takes in aircraft reports from before its run, but can't have seen these.
 4. --stations: any other network, as a CSV with the columns lat, lon and any of temp_f, dew_point_f, humidity_pct,
@@ -65,14 +66,23 @@ def airports(c, storm, args):
     c.surface = [o for o in c.surface if not held_back(o["id"])]
     skies = {r["id"]: r["layers"] for r in c.reports}
     c.reports = [r for r in c.reports if not held_back(r["id"])]
-    m = maps.Maps(c)
+    m = maps.Maps(c, model=args.model)
+    m._load_model()
     m.build()
     vol = None
     if args.sky:
         from cloud3d import Cloud3D
         vol = Cloud3D(c, storm)
         vol.refresh()
-    print(f"\n1. {len(test)} airports held back, everything rebuilt from the other {len(c.surface)}")
+    print(f"\n1. {len(test)} airports held back, everything rebuilt from the other {len(c.surface)}"
+          f"{'' if m.modelled else ' (without the temperature model)'}")
+    for name, letter in (("United States", "K"), ("Canada", "C"), ("Mexico", "M")):
+        some = [o for o in test if o["id"].startswith(letter)]
+        print(f"\n {name}: {len(some)} airports")
+        compare(some, c, m, vol, storm, skies)
+
+
+def compare(test, c, m, vol, storm, skies):
     got, base = {}, {}
     ceil, near_ceil, rain, vis, clear = [], [], [], [], []
     for o in test:
@@ -106,8 +116,7 @@ def airports(c, storm, args):
     if ceil:
         table("ceiling below 12,000 ft", ceil)
         table("  the nearest airport's", near_ceil)
-    print("\n2. Radar against the weather those airports reported")
-    table("rain or snow falling", rain)
+    table("rain or snow, by radar", rain)
 
 
 def aircraft(a):
@@ -168,6 +177,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--stations", help="CSV of another network's current readings")
     ap.add_argument("--no-sky", dest="sky", action="store_false", help="skip the clouds (a satellite download)")
+    ap.add_argument("--no-model", dest="model", action="store_false", help="temperature from the airports alone, without the GFS")
     args = ap.parse_args()
     c = clouds.Clouds()
     c.load()

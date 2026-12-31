@@ -1,6 +1,6 @@
 # MSCLO: aircraft position forecaster and live weather
 
-*Pronounced "Miss Cleo".*
+MSCLO stands for Mesoscale System for Coordinate-Linked Outlooks. *Pronounced "Miss Cleo".*
 
 Forecasts aircraft positions over the lower 48 up to 30 minutes ahead, from adsb.lol ADS-B data and,
 optionally, FAA SWIM flight data. Feeds [Airspace 3D](https://bradploeger.github.io/tools/airspace/) and SkyTag
@@ -39,7 +39,7 @@ through `https://msclo.arkturis.com`. The old address, `https://ads-b.arkturis.c
 | `deploy/` | systemd units, the nginx location block, and a WireGuard script for an adsb.lol feeder (below) |
 | `tools/fit_temperature.py` | Chooses the temperature model's weights from a year of airport and climate station readings, and scores it on days and stations it never saw |
 
-**Using the API?** See the [API guide](docs/API.md) for every endpoint and field, with examples, limits, privacy and data terms, or the
+**Using the API?** See the [API guide](https://msclo.arkturis.com/apidocs) for every endpoint and field, with examples, limits, privacy and data terms, or the
 [OpenAPI description](docs/openapi.yaml).
 
 ## Setup
@@ -240,7 +240,7 @@ loading. It needs Pillow (`venv/bin/pip install -r requirements.txt`); `--no-sto
 
 ## 3D clouds (MSCLO)
 
-`/v2/clouds/us` and `/v2/clouds/3d/...` (Mesoscale Satellite Cloud Layer Observations) work like the radar: nothing is downloaded until someone
+`/v2/clouds/us` and `/v2/clouds/3d/...` work like the radar: nothing is downloaded until someone
 asks, then the newest GOES-East and GOES-West cloud layers and cloud tops (about 1.4 MB every 5 minutes) are merged with the airport reports
 and the radar, until 10 minutes after the last request. Building one takes a few seconds. When `satclouds.py` already has the newest GOES-East file, that copy is used instead of a second download. It needs h5py; `--no-cloud3d` turns it off.
 `deploy/nginx-msclo.conf` serves it under its own name, msclo.arkturis.com. Tests: `python3 -m unittest discover tests`.
@@ -289,7 +289,7 @@ needs eccodes and downloads GFS fields every few hours; without them, or with `-
 ## MSCLO Traffic
 
 `/v2/traffic` sends each aircraft's last fix, speed and route, and the viewer works out where it is, as with the elements of an orbit
-([API guide](docs/API.md#msclo-traffic)). `layers.py` writes `layers.npz` every 10 s (`--layers`, empty = off). It keeps the FAA's data
+([API guide](https://msclo.arkturis.com/apidocs#msclo-traffic)). `layers.py` writes `layers.npz` every 10 s (`--layers`, empty = off). It keeps the FAA's data
 and adsb.lol's apart until the end:
 
 | | From | Holds |

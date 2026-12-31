@@ -1,10 +1,10 @@
-/* Where aircraft are, from /v2/traffic (docs/API.md, "MSCLO Traffic"). The reference client: no dependencies, runs in a browser or Node.
+/* Where aircraft are, from /v2/traffic (https://msclo.arkturis.com/apidocs#msclo-traffic). The reference client: no dependencies, runs in a browser or Node.
 
      const traffic = new Traffic();
      traffic.load(await (await fetch(base + "/v2/traffic/40.7/-73.9/40")).json());     // every 15 s or so
      for (const a of traffic.at(Date.now() / 1000)) draw(a);                          // every frame, with no request
 
-   tests/traffic_vectors.json has worked answers, to check a port to another language against. */
+   https://msclo.arkturis.com/assets/msclo-traffic-vectors.json has worked answers, to check a port to another language against. */
 
 const R = 3440.065, RAD = Math.PI / 180, ACCEL_TAU = 60, EASE = 300, COURSE_NM = 1, MAX_AHEAD = 2700, GRACE = 120, MAX_ALT = 51000;
 const [T, LAT, LON, ALT, GS, TRK, ACC, VR, SEL, GROUND] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];

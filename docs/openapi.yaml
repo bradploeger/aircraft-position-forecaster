@@ -3,8 +3,10 @@ info:
   title: MSCLO
   version: "2"
   description: >-
-    Live aircraft over the lower 48 states with forecasts for flights on an FAA flight plan, plus airport cloud reports.
-    Free, with no key. Not for navigation. Full guide: https://github.com/bradploeger/aircraft-position-forecaster/blob/main/docs/API.md
+    Mesoscale System for Coordinate-Linked Outlooks: live aircraft with forecasts for flights on an FAA flight plan, 3D clouds,
+    3D weather radar, and extrapolated weather, over the lower 48 states. The weather also
+    reaches about 200 miles into Canada and Mexico.
+    Free, with no key. Not for navigation. Full guide: https://msclo.arkturis.com/apidocs
   license: {name: ODbL-1.0 (traffic data), url: https://opendatacommons.org/licenses/odbl/1-0/}
 servers: [{url: https://msclo.arkturis.com}]
 security: []
@@ -121,7 +123,7 @@ paths:
         "503": { description: "Radar unavailable, or still loading (loading is true: ask again in a few seconds)" }
   /v2/storms/us:
     get:
-      summary: 3D weather radar for the whole lower 48, in 0.1 degree cells (binary; see the API guide)
+      summary: 3D weather radar for the whole mosaic (20 to 55 north, 130 to 60 west), in 0.1 degree cells (binary; see the API guide)
       responses:
         "200": { description: Same format as the area endpoint, content: { application/octet-stream: { schema: { type: string, format: binary } } } }
         "503": { description: Radar unavailable or still loading }
@@ -129,7 +131,7 @@ paths:
     get:
       operationId: getWeather
       summary: The weather at a point, estimated from every MSCLO product
-      description: Extrapolated by a model from nearby data, so it may be incorrect. Show the notice wherever people see the report. Fields are described in the API guide.
+      description: Covers 22.5 to 52.5 north and 129.5 to 62.5 west, and is a 404 outside it. Parts with no data, such as radar where none reaches, are left out and named in missing. Extrapolated by a model from nearby data, so it may be incorrect. Show the notice wherever people see the report. Fields are described in the API guide.
       parameters:
         - {$ref: '#/components/parameters/lat'}
         - {$ref: '#/components/parameters/lon'}
@@ -139,10 +141,22 @@ paths:
         '404': {$ref: '#/components/responses/Error'}
         '429': {description: Over the rate limit. The body is HTML.}
         '503': {$ref: '#/components/responses/Error'}
+  /v2/maps/us/{name}:
+    get:
+      operationId: getMapUs
+      summary: A national map of the weather at the ground, winds aloft or 24-hour rainfall (binary; see the API guide)
+      description: Extrapolated by a model from nearby data, so it may be incorrect. Show the header's notice wherever people see the map. Read the grid (nx, ny, north, west) from the header, since the area can change.
+      parameters:
+        - {name: name, in: path, required: true, description: Which map, schema: {type: string, enum: [temp, temp-elevation, feels-like, feel, hug, dew-point, humidity, visibility, pressure, wind, winds-aloft, rain-24h, rain-24h-radar]}}
+      responses:
+        '200': {description: "A 4-byte little-endian length, a JSON header, then one byte per cell for each plane", content: {application/octet-stream: {schema: {type: string, format: binary}}}}
+        '404': {$ref: '#/components/responses/Error'}
+        '429': {description: Over the rate limit. The body is HTML.}
+        '503': {$ref: '#/components/responses/Error'}
   /v2/clouds/us:
     get:
       operationId: getClouds3dUs
-      summary: "3D clouds, rain and snow for the whole lower 48: MSCLO (binary; see the API guide)"
+      summary: "3D clouds, rain and snow for 20 to 55 north and 130 to 60 west: MSCLO (binary; see the API guide)"
       description: >-
         GOES-East/West cloud layers, airport cloud bases and MRMS radar on a 0.1 degree grid with 0.5 km layers, rebuilt every 5 minutes.
         A 4-byte little-endian header length, a JSON header, then two planes of one byte per cell (west to east, north to south, bottom to top):
@@ -161,7 +175,7 @@ paths:
       responses:
         "200": { description: Header length, JSON header and two planes, content: { application/octet-stream: { schema: { type: string, format: binary } } } }
         "400": {$ref: '#/components/responses/Error'}
-        "404": { description: Outside the picture (lower 48) }
+        "404": { description: Outside the picture (20 to 55 north, 130 to 60 west) }
         "503": { description: "Satellite data unavailable, or the first picture is being built" }
   /v2/clouds/us/frames:
     get:
@@ -192,6 +206,12 @@ paths:
         '400': {$ref: '#/components/responses/Error'}
         '429': {description: Over the rate limit. The body is HTML.}
         '503': {$ref: '#/components/responses/Error'}
+  /v2/status:
+    get:
+      operationId: getStatus
+      summary: The server's own status (aircraft counts, error model, state of each product, requests per type per hour)
+      responses:
+        '200': {description: Status, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
   /health:
     get:
       operationId: getHealth

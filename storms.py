@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-3D weather radar for the lower 48, from the National Weather Service's MRMS mosaic (every NEXRAD radar merged onto
+3D weather radar for the lower 48, southern Canada and the edge of Mexico, from the National Weather Service's MRMS mosaic (every NEXRAD radar and Canada's merged onto
 one grid about every 2 minutes).
 
 A whole scan is about 30 MB, so nothing is downloaded until someone asks for storms, and downloads stop again
@@ -34,6 +34,7 @@ TILE = 250                   # cells on a tile's side
 RADII = (30, 60, 100, 150)   # nm; requests are rounded up to one of these, so they share answers
 US_CELLS = 10                # the whole-country answer: 10 x 10 cells (0.1 degree) become one, in 1 km layers
 CACHE_MAX = 24
+SEEN_KM = 5.0                # a place where no radar sees anything up to here has no radar, rather than no rain
 ATTRIBUTION = "NOAA/NWS Multi-Radar/Multi-Sensor System (MRMS)"
 
 
@@ -108,8 +109,9 @@ def pooled_at(stamp, top_km, load=_get):
     return t, levels, north - mid, west + mid, step * US_CELLS
 
 
-def decode(data):
-    """One MRMS GRIB2 file -> (dBZ as uint8 rows from north to south, north, west, step in degrees)."""
+def decode(data, seen=None):
+    """One MRMS GRIB2 file -> (dBZ as uint8 rows from north to south, north, west, step in degrees). No echo and no radar are
+    both 0. seen: a list, which gets a bool array of where any radar reaches at this level, on the coarse (US_CELLS) grid."""
     with gzip.GzipFile(fileobj=io.BytesIO(data)) as z:
         b = z.read(MAX_BYTES)
     if b[:4] != b"GRIB":
@@ -142,10 +144,18 @@ def decode(data):
     if im.size != (nx, ny) or not im.mode.startswith("I;16"):
         raise ValueError("unexpected image")
     ref, two, ten = pack
-    lut = np.clip(np.rint((ref + np.arange(65536) * two) * ten), 0, 80).astype(np.uint8)      # -99 no echo, -999 no coverage -> 0
+    dbz = (ref + np.arange(65536) * two) * ten
+    lut = np.clip(np.rint(dbz), 0, 80).astype(np.uint8)      # -99 no echo, -999 no coverage -> 0
+    reached = dbz > -900
     out = np.empty((ny, nx), np.uint8)
+    where = np.zeros((ny // US_CELLS, nx // US_CELLS), bool)
     for j in range(0, ny, TILE):                 # in strips: looking up all 24.5 million cells at once takes 250 MB
-        out[j:j + TILE] = lut[np.asarray(im.crop((0, j, nx, min(j + TILE, ny))))]
+        raw = np.asarray(im.crop((0, j, nx, min(j + TILE, ny))))
+        out[j:j + TILE] = lut[raw]
+        if seen is not None:
+            where[j // US_CELLS:(j + TILE) // US_CELLS] = pooled(reached[raw])
+    if seen is not None:
+        seen.append(where)
     return out, north, west, step
 
 
@@ -164,22 +174,29 @@ class Scan:
     def __init__(self, stamp, load=_get):
         self.time = datetime.strptime(stamp, "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc)
         self.levels = []
-        us = {}
+        us, seen = {}, []
         self.us_levels = {}                                  # km -> the whole country at 0.1 degree, every level (cloud volume)
         with ThreadPoolExecutor(3) as ex:                    # downloads overlap; decoding stays one level at a time
             jobs = OrderedDict((k, ex.submit(load, f"{BUCKET}/{_prefix(k, stamp)}.grib2.gz")) for k in LEVELS)
             for k in LEVELS:
                 data = jobs.pop(k).result()
                 with BUILD:
-                    a, self.north, self.west, self.step = decode(data)
+                    a, self.north, self.west, self.step = decode(data, seen if k <= SEEN_KM else None)
                     self.shape = a.shape
                     self.levels.append(tiles(a))
                     self.us_levels[k] = pooled(a)
                     del a
                 if k == int(k):
                     us[k] = self.us_levels[k]
+        self.seen = np.logical_or.reduce(seen)               # at 0.1 degree: does any radar reach here, up to SEEN_KM?
         mid = (US_CELLS - 1) / 2 * self.step
         self.us = gzip.compress(self._pack(np.stack([us[k] for k in sorted(us)]), self.north - mid, self.west + mid, self.step * US_CELLS, 1.0, 1.0), 5)
+
+    def reaches(self, lat, lon):
+        """Does any radar see the air over this point? Most of northern Mexico and the open sea have none."""
+        cell = self.step * US_CELLS
+        j, i = int((self.north + self.step / 2 - lat) / cell), int((lon - self.west + self.step / 2) / cell)
+        return 0 <= j < self.seen.shape[0] and 0 <= i < self.seen.shape[1] and bool(self.seen[j, i])
 
     def us_volume(self, z0, dz, nz):
         """(nz, ny, nx) dBZ on the 0.1-degree grid at heights z0, z0 + dz, ... km (see pooled_volume)."""

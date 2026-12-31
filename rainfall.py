@@ -39,6 +39,7 @@ from datetime import datetime, timezone
 
 import numpy as np
 
+import area
 import maps
 from maps import Grid, NOTICE, _d2
 from memory import BUILD
@@ -59,7 +60,7 @@ STALE_H = 6                  # with no newer gauges than this, the maps are take
 MAX_BYTES = 60_000_000
 MM_PER_IN = 25.4
 
-GRID = Grid(49.975, 24.025, -124.975, -66.025, 0.05)     # cell centres; each is 5 x 5 of the mosaic's cells
+GRID = Grid(area.NORTH - 0.025, area.SOUTH + 0.025, area.WEST + 0.025, area.EAST - 0.025, 0.05)     # cell centres; each is 5 x 5 of the mosaic's cells
 CELL = 5
 MOSAIC = (3500, 7000, 55.0, -130.0)                      # rows, columns, north and west edges
 NO_RADAR = 65535                                         # in the packed hours: outside the radars' reach

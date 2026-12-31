@@ -54,7 +54,7 @@ def test_surface_skips_old_reports():
 
 def test_spread_matches_an_airport_and_blanks_far_away():
     g = maps.spread(maps.COARSE, np.array([38.6]), np.array([-91.0]), np.array([50.0]))
-    j, i = round((50 - 38.6) / 0.2), round((-91 + 125) / 0.2)
+    j, i = round((maps.COARSE.north - 38.6) / 0.2), round((-91 - maps.COARSE.west) / 0.2)
     assert abs(g[j, i] - 50) < 0.01 and np.isnan(g[0, 0])
 
 
@@ -64,7 +64,7 @@ def test_temperature_at_elevation_follows_the_airports_lapse_rate():
     lat, lon = 39 + rng.uniform(-1, 1, 80), -105 + rng.uniform(-1.3, 1.3, 80)
     z = rng.uniform(1.0, 2.5, 80)
     elev = np.full((maps.FINE.ny, maps.FINE.nx), 1.5)
-    j, i = round((50 - 39) / 0.1), round((-105 + 125) / 0.1)
+    j, i = round((maps.FINE.north - 39) / 0.1), round((-105 - maps.FINE.west) / 0.1)
     elev[j, i] = 4.0
     t = maps.at_elevation(maps.FINE, elev, lat, lon, z, 20 - 8 * z, maps.LAPSE_C_KM, maps.LAPSE_LIMITS)
     assert abs(t[j, i] - (20 - 8 * 4.0)) < 1.5          # the measured lapse rate, not the standard one
@@ -75,7 +75,7 @@ def test_flat_airports_lean_on_the_standard_lapse_rate():
     lat, lon = np.array([39.0, 39.5, 38.5, 39.0]), np.array([-95.0, -95.0, -95.0, -94.4])
     z = np.full(4, 0.3)
     elev = np.full((maps.FINE.ny, maps.FINE.nx), 0.3)
-    j, i = round((50 - 39) / 0.1), round((-95 + 125) / 0.1)
+    j, i = round((maps.FINE.north - 39) / 0.1), round((-95 - maps.FINE.west) / 0.1)
     elev[j, i] = 1.3
     t = maps.at_elevation(maps.FINE, elev, lat, lon, z, np.full(4, 10.0), maps.LAPSE_C_KM, maps.LAPSE_LIMITS)
     assert abs(t[j, i] - (10 + maps.LAPSE_C_KM)) < 0.5

@@ -67,7 +67,7 @@ class Projection(unittest.TestCase):
 class Decode(unittest.TestCase):
     def test_puts_cloud_where_it_is_and_clear_sky_is_clear(self):
         c = satclouds.decode(fake_file(cf1_at=(40.0, -100.0), bad_cloudy_at=(35.0, -85.0)))
-        self.assertEqual(c.shape, (5, 280, 635))
+        self.assertEqual(c.shape, (5, 300, 670))
         self.assertEqual(at(c, 0, 40.0, -100.0), 80)
         self.assertEqual(at(c, 1, 40.0, -100.0), 0)
         self.assertEqual(at(c, 0, 45.0, -90.0), 0)                     # clear, even though flagged "bad"
@@ -77,8 +77,8 @@ class Decode(unittest.TestCase):
 
 class Area(unittest.TestCase):
     def setUp(self):
-        cover = np.zeros((5, 280, 635), np.uint8)
-        cover[0, 110, 270] = 77                                        # the cell at 39.95 N, 100.45 W
+        cover = np.zeros((5, 300, 670), np.uint8)
+        cover[0, 125, 290] = 77                                        # the cell at 39.95 N, 100.45 W
         self.scan = satclouds.Scan(cover, 1_798_035_070)
 
     def test_cuts_out_the_circle_as_a_box(self):
@@ -97,7 +97,7 @@ class Area(unittest.TestCase):
 
     def test_nothing_outside_the_grid_or_where_nothing_was_seen(self):
         self.assertIsNone(self.scan.area(10.0, -150.0, 30))
-        self.assertIsNone(satclouds.Scan(np.full((5, 280, 635), satclouds.NONE, np.uint8), 0).area(40.0, -100.0, 30))
+        self.assertIsNone(satclouds.Scan(np.full((5, 300, 670), satclouds.NONE, np.uint8), 0).area(40.0, -100.0, 30))
 
 
 class Listing(unittest.TestCase):

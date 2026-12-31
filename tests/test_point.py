@@ -1,12 +1,13 @@
-import gzip, json, threading, time, urllib.error, urllib.request
+import gzip, io, json, struct, threading, time, urllib.error, urllib.request
 from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace as NS
 
 import numpy as np
 import pytest
+from PIL import Image
 
-import aloft, cloud3d, feed_server, goes, maps, motion, point, storms
+import aloft, area, cloud3d, feed_server, goes, maps, motion, point, storms
 from test_maps import at, decode, obs
 
 LAT, LON, KM_FT = 39.0, -105.0, 3280.84
@@ -33,6 +34,7 @@ def scan(echoes):
         a = np.zeros(s.shape, np.uint8)
         a[round((s.north - LAT) / 0.01), round((LON - s.west) / 0.01)] = echoes.get(km, 0)
         s.levels.append(storms.tiles(a))
+    s.seen = np.ones((60, 60), bool)
     return s
 
 
@@ -42,6 +44,42 @@ def volume(column):
     for k, pct in column.items():
         cloud[k] = pct
     return NS(cloud=cloud, grid=g, meta={"time": "2026-12-27T19:21:18Z"})
+
+
+def test_the_area_reaches_past_the_borders():
+    for lat, lon in ((43.6, -79.4), (45.5, -73.6), (49.3, -123.1), (51.0, -114.1), (52.1, -106.7), (44.6, -63.6), (25.7, -100.3), (28.6, -106.1)):
+        assert area.inside(lat, lon)        # Toronto, Montreal, Vancouver, Calgary, Saskatoon, Halifax, Monterrey, Chihuahua
+        assert point.report(lat, lon) is not None
+    assert point.report(53.5, -113.5) is None and point.report(19.4, -99.1) is None          # Edmonton, Mexico City
+    g = maps.FINE
+    assert maps.load_elevation().shape == (g.ny, g.nx) and (g.north, g.west) == (area.NORTH, area.WEST)
+    assert abs(maps.load_elevation()[round((g.north - 51.0) / g.step), round((-114.1 - g.west) / g.step)] - 1.07) < 0.1      # Calgary, km
+
+
+def test_no_radar_is_not_no_rain():
+    s = scan({})
+    assert point.radar(LAT, LON, s, 5000, 60)["precip"] == "none"
+    s.seen[:] = False
+    assert point.radar(LAT, LON, s, 5000, 60) is None
+
+
+def test_radar_reach_is_read_from_the_mosaic():
+    # 250 x 500 cells: radar everywhere but the western half, one echo; -999 is no radar and -99 is no echo
+    v = np.full((250, 500), -99, np.int32)
+    v[:, :250] = -999
+    v[5, 455] = 40
+    png = io.BytesIO()
+    Image.fromarray((v + 999).astype(np.uint16)).save(png, "PNG")
+    sec = lambda n, body: struct.pack(">IB", 5 + len(body), n) + body
+    grid = bytearray(67)
+    struct.pack_into(">II", grid, 25, 500, 250); struct.pack_into(">II", grid, 41, 54995000, 230005000); struct.pack_into(">I", grid, 58, 10000)
+    pack = struct.pack(">IHfHHB", v.size, 41, -999.0, 0, 0, 16)
+    data = gzip.compress(b"GRIB" + bytes(12) + sec(3, bytes(grid)) + sec(5, pack) + sec(6, b"\xff") + sec(7, png.getvalue()) + b"7777")
+    seen = []
+    a, north, west, step = storms.decode(data, seen)
+    assert a[5, 455] == 40 and a.max() == 40 and np.count_nonzero(a) == 1
+    assert seen[0].shape == (25, 50) and not seen[0][:, :25].any() and seen[0][:, 25:].all()
+    assert np.array_equal(storms.decode(data)[0], a)
 
 
 def test_visibility_map_is_the_nearest_stations_report():

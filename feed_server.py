@@ -34,8 +34,9 @@ Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
                                         Adds "sat": live cloud cover by height band from GOES-East (see satclouds.py)
   /v2/storms/{lat}/{lon}/{nm}           3D weather radar around a point (max 150 nm), binary: see storms.py. 503 with
                                         {"loading": true} while the first scan downloads (about 20 s); ask again then
-  /v2/storms/us                         the same for the whole lower 48, coarser (0.1 degree cells)
-  /v2/clouds/us                         3D clouds and rain for the whole lower 48 (0.1 degree, 0.5 km layers), binary:
+  /v2/storms/us                         the same for the whole mosaic (lower 48, southern Canada, northern
+                                        Mexico), coarser (0.1 degree cells)
+  /v2/clouds/us                         3D clouds and rain for the same area (0.1 degree, 0.5 km layers), binary:
                                         see cloud3d.py. GOES-East/West cloud layers, airport cloud bases and MRMS radar,
                                         rebuilt every 5 minutes. 503 while the first picture is being built
   /v2/clouds/3d/{lat}/{lon}/{nm}        the same around a point (max 150 nm)
@@ -50,7 +51,8 @@ Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
                                         snow from radar corrected with gauges, and rain-24h-radar, radar alone (every hour, see
                                         rainfall.py)
   /v2/weather/{lat}/{lon}               the weather at a point, read off every product above: surface, sky, radar at each
-                                        height, winds aloft, a sentence or two, and the next two days. JSON; see point.py
+                                        height, winds aloft, a sentence or two, and the next two days. JSON; see point.py.
+                                        The lower 48 and about 200 miles into Canada and Mexico (area.py)
   /health                               feed age and counts (for monitoring)
   /status                               status page for the forecaster and MSCLO (HTML, see status.py), with a plain count
                                         of requests per type per hour (no other detail, kept in requests.json); /v2/status
@@ -83,6 +85,7 @@ from urllib.parse import urlsplit, parse_qs
 import numpy as np
 
 import memory
+from area import OUTSIDE
 from circles import CIRCLES, circle_for, DemandRecorder
 import status
 from clouds import Clouds, MAX_RADIUS_NM as CLOUDS_MAX_NM
@@ -540,7 +543,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(503, {"msg": "satellite data unavailable"} if self.cloud3d.error else {"msg": "building the first picture", "loading": True}, max_age=0)
             # Rounded like every other location, and not counted as demand
             body = vol.us if not m.groups() else self.cloud3d.answer(vol, round_coord(lat), round_coord(lon), min(r, 150))
-            return self._send_storms(body) if body else self._send(404, {"msg": "outside the cloud picture (lower 48)"})
+            return self._send_storms(body) if body else self._send(404, {"msg": "outside the cloud picture (the lower 48, southern Canada and northern Mexico)"})
         if kind in ("frames", "frame"):
             if self.cloud3d is None:
                 return self._send(503, {"msg": "3D clouds are turned off on this server"}, max_age=0)
@@ -557,7 +560,7 @@ class Handler(BaseHTTPRequestHandler):
             import point
             doc = point.report(round_coord(lat), round_coord(lon), self.clouds, self.maps, self.cloud3d, self.storms, self.aloft, self.forecast, self.rainfall)
             if doc is None:
-                return self._send(404, {"msg": "outside the lower 48"})
+                return self._send(404, {"msg": OUTSIDE})
             if not any(k in doc for k in ("surface", "sky", "radar", "aloft", "forecast", "rainfall")):
                 return self._send(503, {"msg": "no weather yet", "loading": bool(doc["loading"])}, max_age=0)
             return self._send(200, doc, max_age=5 if doc["loading"] else 60)
@@ -596,7 +599,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(503, {"msg": "radar unavailable"} if self.storms.error else {"msg": "loading the latest scan", "loading": True}, max_age=0)
             # Rounded like every other location, and not counted as demand
             body = scan.us if not m.groups() else self.storms.answer(scan, round_coord(lat), round_coord(lon), r)
-            return self._send_storms(body) if body else self._send(404, {"msg": "outside the radar mosaic (lower 48)"})
+            return self._send_storms(body) if body else self._send(404, {"msg": "outside the radar mosaic (the lower 48, southern Canada and northern Mexico)"})
         if not feed.gen or time.time() - feed.gen > STALE_FAIL_S:
             return self._send(503, {"msg": "traffic feed unavailable"}, max_age=0)
 

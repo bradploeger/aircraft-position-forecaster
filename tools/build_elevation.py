@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Builds data/elevation-0p1.bin.gz: the average ground elevation of each 0.1 degree cell of the lower 48, for the
+Builds data/elevation-0p1.bin.gz: the average ground elevation of each 0.1 degree cell of the area covered (area.py), for the
 temperature-at-elevation and feels-like maps (maps.py). Run once; the file is checked in.
 
 Source: the Terrarium elevation tiles on AWS (Mapzen/Linux Foundation "Terrain Tiles", from USGS 3DEP/SRTM and

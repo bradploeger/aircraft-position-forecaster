@@ -96,7 +96,9 @@ def test_missing_readings_are_filled_in(tmp_path):
     fake.load(NOW)
     m.steps, m.run_time = fake.steps, fake.run_time
     t = m.map(airports(dew_c=None, wind_kt=None, sky=None), NOW.timestamp())
-    assert np.isfinite(t).mean() > 0.9
+    g = maps.FINE
+    lower_48 = np.s_[round((g.north - 50) / g.step):round((g.north - 24) / g.step), round((-125 - g.west) / g.step):round((-66 - g.west) / g.step)]
+    assert np.isfinite(t[lower_48]).mean() > 0.9
 
 
 def test_sun():

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-National surface maps for the lower 48, from airport reports (METARs).
+National surface maps for the lower 48 and the 200 miles past its borders (area.py), from airport reports (METARs).
 
 The airport reports are already downloaded every few minutes for the clouds (clouds.py). Every 30 minutes this turns
 them into maps, served at /v2/maps/us/{name} and, with object storage on, published as msclo/maps/{name}.bin.gz:
@@ -18,7 +18,7 @@ them into maps, served at /v2/maps/us/{name} and, with object storage on, publis
                   station's newest report, not a blend, since fog and showers are too patchy to average
 
 Spreading: each cell is a weighted average of the airports within REACH_KM, the nearer the heavier. A cell farther
-than GAP_KM from every airport is left blank (open ocean, deep Mexico).
+than GAP_KM from every airport is left blank (open ocean, parts of northern Mexico).
 
 Temperature at elevation: airports sit in valleys and on plains, so spreading their readings paints the mountains as
 warm as the valleys. tempmodel.py works out how each spot differs from the airports around it. When it can't (it needs
@@ -45,6 +45,7 @@ from datetime import datetime, timezone
 
 import numpy as np
 
+import area
 from memory import BUILD
 
 EVERY_S = 1800              # new maps every 30 minutes (airports report about once an hour)
@@ -87,8 +88,8 @@ class Grid:
         return self.west + np.arange(self.nx) * self.step
 
 
-COARSE = Grid(50.0, 24.0, -125.0, -66.0, 0.2)
-FINE = Grid(50.0, 24.0, -125.0, -66.0, 0.1)
+COARSE = Grid(area.NORTH, area.SOUTH, area.WEST, area.EAST, 0.2)
+FINE = Grid(area.NORTH, area.SOUTH, area.WEST, area.EAST, 0.1)
 
 
 def _d2(plat, plon, slat, slon):

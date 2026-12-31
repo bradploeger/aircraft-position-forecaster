@@ -22,7 +22,7 @@ Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
   /v2/all                               every aircraft (lower 48)
   /v2/hex/{hex}  /v2/callsign/{cs}  /v2/reg/{reg}
   /v2/traffic/{lat}/{lon}/{nm}           each aircraft's last fix, speed and route, for the client to work out where it is at
-  /v2/traffic/all                        any moment (docs/API.md, "MSCLO Traffic"; layers.py). FAA and ADS-B records are kept apart.
+  /v2/traffic/all                        any moment (https://msclo.arkturis.com/apidocs#msclo-traffic; layers.py). FAA and ADS-B records are kept apart.
                                         ?routes=0 leaves the routes out
   /v2/traffic/routes/{id,id,...}                those routes. A route never changes, so it can be kept for good
   /v2/clouds/{lat}/{lon}/{nm}           airport cloud reports within nm (max 100) of a point, from the National Weather
@@ -493,7 +493,7 @@ class Handler(BaseHTTPRequestHandler):
                 break
         else:
             self._count("unknown")
-            return self._send(404, {"msg": "unknown endpoint; see https://github.com/bradploeger/aircraft-position-forecaster/blob/main/docs/API.md"})
+            return self._send(404, {"msg": "unknown endpoint; see https://msclo.arkturis.com/apidocs"})
 
         self._count(request_type(kind, u.path, m))
         if kind in ("status", "statuspage", "statuscss"):

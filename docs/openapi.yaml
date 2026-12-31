@@ -3,8 +3,9 @@ info:
   title: MSCLO
   version: "2"
   description: >-
-    Live aircraft over the lower 48 states with forecasts for flights on an FAA flight plan, plus airport cloud reports.
-    Free, with no key. Not for navigation. Full guide: https://github.com/bradploeger/aircraft-position-forecaster/blob/main/docs/API.md
+    Mesoscale System for Coordinate-Linked Outlooks: live aircraft with forecasts for flights on an FAA flight plan, 3D clouds,
+    3D weather radar, and extrapolated weather, over the lower 48 states.
+    Free, with no key. Not for navigation. Full guide: https://msclo.arkturis.com/apidocs
   license: {name: ODbL-1.0 (traffic data), url: https://opendatacommons.org/licenses/odbl/1-0/}
 servers: [{url: https://msclo.arkturis.com}]
 security: []
@@ -139,6 +140,18 @@ paths:
         '404': {$ref: '#/components/responses/Error'}
         '429': {description: Over the rate limit. The body is HTML.}
         '503': {$ref: '#/components/responses/Error'}
+  /v2/maps/us/{name}:
+    get:
+      operationId: getMapUs
+      summary: A national map of the weather at the ground, winds aloft or 24-hour rainfall (binary; see the API guide)
+      description: Extrapolated by a model from nearby data, so it may be incorrect. Show the header's notice wherever people see the map.
+      parameters:
+        - {name: name, in: path, required: true, description: Which map, schema: {type: string, enum: [temp, temp-elevation, feels-like, feel, hug, dew-point, humidity, visibility, pressure, wind, winds-aloft, rain-24h, rain-24h-radar]}}
+      responses:
+        '200': {description: "A 4-byte little-endian length, a JSON header, then one byte per cell for each plane", content: {application/octet-stream: {schema: {type: string, format: binary}}}}
+        '404': {$ref: '#/components/responses/Error'}
+        '429': {description: Over the rate limit. The body is HTML.}
+        '503': {$ref: '#/components/responses/Error'}
   /v2/clouds/us:
     get:
       operationId: getClouds3dUs
@@ -192,6 +205,12 @@ paths:
         '400': {$ref: '#/components/responses/Error'}
         '429': {description: Over the rate limit. The body is HTML.}
         '503': {$ref: '#/components/responses/Error'}
+  /v2/status:
+    get:
+      operationId: getStatus
+      summary: The server's own status (aircraft counts, error model, state of each product, requests per type per hour)
+      responses:
+        '200': {description: Status, content: {application/json: {schema: {type: object, additionalProperties: true}}}}
   /health:
     get:
       operationId: getHealth

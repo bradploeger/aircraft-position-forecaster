@@ -1,7 +1,7 @@
 """MSCLO Traffic: how to work out where every aircraft is, instead of where it is.
 
 Like the elements of an orbit, each aircraft is sent as its last real fix, its speed, and the line it is moving along. The phone
-does the rest, for any moment, with no more help from the server (docs/API.md, "MSCLO Traffic"; clients/msclo-traffic.js is the reference code).
+does the rest, for any moment, with no more help from the server (https://msclo.arkturis.com/apidocs#msclo-traffic; clients/msclo-traffic.js is the reference code).
 
 FAA data and ADS-B are kept apart until the last step, because of the FAA's LADD rules:
 

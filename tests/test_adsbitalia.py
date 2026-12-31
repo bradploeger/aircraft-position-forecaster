@@ -145,10 +145,10 @@ class WithForecaster(Base):
             self.assertEqual("ADSBItalia queries" in str(page), on)
 
     def test_added_counts_only_what_adsb_lol_lacks_and_never_listed_aircraft(self):
-        rows = [plane(HX[OTHER]), plane("abc001", 40.0, -100.0), plane("abc002", 52.0, -100.0), plane(HX[LISTED], flight=LISTED)]
+        rows = [plane(HX[OTHER]), plane("abc001", 40.0, -100.0), plane("abc002", 54.0, -100.0), plane(HX[LISTED], flight=LISTED)]
         self.reply = lambda: {"now": self.t * 1000, "ac": rows}
         self.run_for(15)
-        self.assertEqual(self.fc.status_doc(self.t)["adsbitalia"]["added"], 1)     # not adsb.lol's, not Canada's, not the listed one
+        self.assertEqual(self.fc.status_doc(self.t)["adsbitalia"]["added"], 1)     # not adsb.lol's, not the one north of the area, not the listed one
         page = str(status.render(status.status_doc({**self.fc.status_doc(self.t), "age_s": 1}, None, 0, None, self.t)))
         self.assertIn("Added by ADSBItalia", page)
         self.fc.box_seen.add(HX[OTHER])

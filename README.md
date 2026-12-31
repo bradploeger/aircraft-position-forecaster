@@ -2,13 +2,13 @@
 
 MSCLO stands for Mesoscale System for Coordinate-Linked Outlooks. *Pronounced "Miss Cleo".*
 
-Forecasts aircraft positions over the lower 48 up to 30 minutes ahead, from adsb.lol ADS-B data and,
+Forecasts aircraft positions over the lower 48 and about 200 miles into Canada and Mexico up to 30 minutes ahead, from adsb.lol ADS-B data and,
 optionally, FAA SWIM flight data. Feeds [Airspace 3D](https://bradploeger.github.io/tools/airspace/) and SkyTag
 through `https://msclo.arkturis.com`. The old address, `https://ads-b.arkturis.com`, gives the same answers for now and will be retired.
 
 | File | What it does |
 |---|---|
-| `adsb_forecaster.py` | Polls the whole lower 48 from adsb.lol in one request, evenly through the day (250 NM circles as a fallback), tracks every aircraft, forecasts paths from FAA route data, detects landings, filters LADD aircraft, writes `feed.npz` (numpy arrays) every 5 s |
+| `adsb_forecaster.py` | Polls the whole area from adsb.lol in one request, evenly through the day (250 NM circles over the lower 48 as a fallback), tracks every aircraft, forecasts paths from FAA route data, detects landings, filters LADD aircraft, writes `feed.npz` (numpy arrays) every 5 s |
 | `adsbitalia.py` | A second source of ADS-B positions, [ADSBItalia](https://adsbitalia.it), off unless switched on ([below](#adsbitalia)) |
 | `tools/check_adsbitalia.py` | Shows what ADSBItalia sends and how much of the US it covers, next to our own feed |
 | `swim_ingest.py` | FAA SWIM (SCDS) ingest: SFDPS and TFMS flight plans, routes, assigned altitudes and radar positions; NASR fix/airway lookup |
@@ -29,7 +29,7 @@ through `https://msclo.arkturis.com`. The old address, `https://ads-b.arkturis.c
 | `rainfall.py` | The last 24 hours of rain and melted snow: radar corrected with about 7,000 gauges, scored by `tools/score_rain.py` |
 | `forecast.py` | The next two days at the ground from the GFS model, every 3 hours, for the point report. About 340 MB of downloads a day; `--no-forecast` turns it off |
 | `point.py` | The weather at a point, `/v2/weather/{lat}/{lon}`: every MSCLO product read at one place, with radar at each height. An estimate, and every answer says so |
-| `area.py` | The area the weather covers: the lower 48 and at least 200 miles into Canada and Mexico. The aircraft still stop at the lower 48 |
+| `area.py` | The area covered, weather and aircraft: the lower 48 and at least 200 miles into Canada and Mexico |
 | `tools/score_clouds.py` | Scores moving the clouds: still, measured motion, winds aloft and the GFS model, against the satellite pictures 15 minutes to 3 hours later |
 | `units.py` | The point report's values by category, each in every unit (milli-electronvolts and Beaufort too): `category` in `/v2/weather` |
 | `tools/score_point.py` | Scores the point report against airports held back from it, the weather they saw, aircraft reports, and any other network's stations given as a CSV |
@@ -117,8 +117,8 @@ adsb.lol allows 500 queries a day without a key (more with a feeder or sponsor k
 
 ### The whole country in one query
 
-adsb.lol's re-api answers a box query, `https://api.adsb.lol/re-api/?box=24,50,-125,-66&jv2` (south, north,
-west, east), with every aircraft in the lower 48 in the same layout as its v2 API: about 7,500 aircraft,
+adsb.lol's re-api answers a box query, `https://api.adsb.lol/re-api/?box=22.5,52.5,-129.5,-62.5&jv2` (south, north,
+west, east), with every aircraft in it in the same layout as its v2 API. The lower 48 alone is about 7,500 aircraft,
 3.7 MB, or 570 KB compressed. It counts as one query, like one circle.
 
 The queries are timed to keep the **sum of position ages** across all aircraft as low as the daily quota
@@ -234,6 +234,10 @@ When polling circles, the forecaster only polls where someone is looking:
 Both services must share a working directory (or pass matching `--demand` paths).
 
 ## Past the borders
+
+**Aircraft:** the same box as the weather, still in one adsb.lol query, so nothing is checked less often. Ids, LADD and call signs work as
+they do in the US. Forecasts need FAA data, so aircraft on an FAA flight plan can have them and the rest are shown where they were last
+seen. If the box query is refused, the fallback circles cover the lower 48 only until it's accepted again.
 
 The weather covers a box from 22.5 to 52.5 N and 129.5 to 62.5 W (`area.py`), so all the land within 200 miles of the lower 48. Checked on
 30 December 2026, over the land in those 200 miles:

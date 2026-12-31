@@ -142,7 +142,7 @@ class Requests(unittest.TestCase):
         self.assertEqual(kind("/v2/lat/40.6/lon/-73.8/dist/45"), "circle")
         self.assertEqual(kind("/v2/box/40/41/-74/-73"), "box")
         self.assertEqual(kind("/v2/all"), "all")
-        self.assertEqual(kind("/v2/hex/abc123"), "hex")
+        self.assertEqual((kind("/v2/hex/0123456789abcdef"), kind("/v2/id/0123456789abcdef")), ("hex", "hex"))
         self.assertEqual(kind("/v2/callsign/JBU1"), "callsign")
         self.assertEqual(kind("/v2/reg/N123"), "reg")
         self.assertEqual(kind("/v2/clouds/40.6/-73.8/70"), "clouds")

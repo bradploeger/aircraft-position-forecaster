@@ -20,6 +20,7 @@ An aircraft without a route, or not yet confirmed on it, is moved in a straight 
 from __future__ import annotations
 import hashlib, json, math, os
 import numpy as np
+import anon
 
 CONFIRM = 3                  # fixes in a row that must agree with a flight plan before an aircraft is put on its route
 RELEASE = 3                  # fixes in a row that disagree before the match is given up
@@ -50,6 +51,11 @@ def fix_list(tr):
             1 if tr.on_ground else 0]
 
 
+def faa_id(fc, cs):
+    """The id of a flight in the FAA's layer. It says nothing about which aircraft it is: the links do."""
+    return fc.anon.id("FAA " + cs)
+
+
 def clean(d):
     return {k: v for k, v in d.items() if v is not None and v != ""}
 
@@ -66,9 +72,10 @@ def course(af, tr):
 
 class Row:
     """One published record: its JSON, and what the server needs to tell whether it can be in an area."""
-    __slots__ = ("js", "t", "lat", "lon", "gs", "geo")
+    __slots__ = ("id", "js", "t", "lat", "lon", "gs", "geo")
 
     def __init__(self, doc, tr, geo=None):
+        self.id = doc["id"]
         self.js = json.dumps(doc, separators=(",", ":"))
         self.t, self.lat, self.lon, self.gs, self.geo = tr.t, tr.lat, tr.lon, 0.0 if tr.on_ground else tr.gs, geo
 
@@ -130,13 +137,13 @@ class FaaLayer:
         if fc.blocked({"hex": fp.hex, "reg": rec.get("r"), "flight": cs, "known": bool(rec),
                        "flags": af.AircraftInfo.flag_names(rec.get("dbFlags"))}):
             return None
-        doc = {"flight": cs, "t": fp.actype, "dep": tr.dep, "arr": tr.arr, "phase": tr.phase, "fix": fix_list(tr)}
+        doc = {"id": faa_id(fc, cs), "flight": anon.public_call(cs, rec.get("r")), "t": fp.actype, "dep": tr.dep, "arr": tr.arr, "phase": tr.phase, "fix": fix_list(tr)}
         if tr.route is not None:
             doc.update(course(af, tr))
         return Row(clean(doc), tr, tr.route.geo if tr.route is not None else None)
 
     def published(self, now, line_max):
-        listing = self.fc.gate.version if self.fc.gate is not None else None
+        listing = (self.fc.gate.version if self.fc.gate is not None else None, self.fc.anon.version)
         for cs, tr in self.fixes.items():
             if now - tr.t > (self.af.MAX_STALE_S if tr.route is not None else line_max) or now > tr.end + self.af.LANDED_GRACE_S:
                 continue
@@ -212,13 +219,18 @@ class AdsbLayer:
         if self.fc.blocked({"hex": hx, "reg": reg, "flight": tr.flight, "known": bool(reg or typ), "flags": flags}):
             return None
         uid = self.ids.setdefault(hx, f"{hx}-{(reg or '').replace('-', '').upper() or '?'}-{typ or '?'}")
-        return Row(clean({"id": uid, "hex": hx, "flight": tr.flight, "r": reg, "t": typ, "desc": inf.get("desc"),
-                          "ownOp": inf.get("ownOp"), "squawk": inf.get("squawk"), "category": inf.get("category"),
-                          "emergency": inf.get("emergency"), "flags": flags, "phase": tr.phase, "fix": fix_list(tr)}), tr)
+        return self._public(self.fc, uid, tr, self.fc.public_call(tr.flight, reg), typ, inf, flags)
+
+    def _public(self, side, uid, tr, call, typ, inf, flags):
+        i = side.anon.id(uid)                              # sent as "hex" too, which clients of this kind of API go by
+        return Row(clean({"id": i, "hex": i, "flight": call, "t": typ, "desc": inf.get("desc"),
+                          "squawk": anon.public_squawk(inf.get("squawk")), "category": inf.get("category"),
+                          "emergency": inf.get("emergency"), "flags": self.af.AircraftInfo.public_flags(flags),
+                          "phase": tr.phase, "fix": fix_list(tr)}), tr)
 
     def published(self, now, line_max, linked):
         """linked: the addresses confirmed on a route, which are shown longer between fixes."""
-        listing = self.fc.gate.version if self.fc.gate is not None else None
+        listing = (self.fc.gate.version if self.fc.gate is not None else None, self.fc.anon.version)
         for hx, tr in self.fixes.items():
             if now - tr.t > (self.af.MAX_STALE_S if hx in linked else line_max):
                 continue
@@ -237,24 +249,23 @@ class AdsbLayer:
         for hx, tr in side.tracks.items():
             if now - tr.t > line_max or hx in self.fixes:
                 continue
-            row = tr.__dict__.get("_row")
-            if row is None:
+            c = tr.__dict__.get("_row")
+            if c is None or c[0] != side.anon.version:
                 inf = side.identity(tr)
-                flags = [f for f in self.af.AircraftInfo.flag_names(inf.get("dbFlags")) or [] if f != "ladd"] or None
-                row = tr.__dict__["_row"] = Row(clean({
-                    "id": side.uid(tr, inf), "hex": hx, "flight": tr.flight, "r": inf.get("r"), "t": inf.get("t"), "desc": inf.get("desc"),
-                    "ownOp": inf.get("ownOp"), "squawk": inf.get("squawk"), "category": inf.get("category"),
-                    "emergency": inf.get("emergency"), "flags": flags, "phase": tr.phase, "fix": fix_list(tr)}), tr)
-            yield hx, row
+                c = tr.__dict__["_row"] = (side.anon.version, self._public(
+                    side, side.uid(tr, inf), tr, side.public_call(tr.flight, inf.get("r")), inf.get("t"), inf,
+                    self.af.AircraftInfo.flag_names(inf.get("dbFlags"))))
+            yield hx, c[1]
 
 
 class Link:
-    __slots__ = ("cs", "agree", "against", "confirmed", "tr", "js")
+    __slots__ = ("cs", "agree", "against", "confirmed", "tr", "js", "ids")
 
     def __init__(self, cs):
         self.cs, self.agree, self.against, self.confirmed = cs, 0, 0, False
         self.tr = None               # a copy of the ADS-B fix with the route ahead of it, or None while it's off the route
         self.js = None
+        self.ids = 0                 # anon version js was made with
 
     def vote(self, yes):
         if yes:
@@ -391,9 +402,10 @@ class Links:
     def row(self, hx, now):
         """The link as published: on: whether it's confirmed and on the route now."""
         ln = self.by_hex[hx]
-        if ln.js is None:
+        if ln.js is None or ln.ids != self.fc.anon.version:
             on = ln.confirmed and ln.tr is not None
-            doc = {"flight": ln.cs, "on": on}
+            ln.ids = self.fc.anon.version
+            doc = {"faa": faa_id(self.fc, ln.cs), "flight": self.fc.public_call(ln.cs, self.adsb.airframe(hx)[1]), "on": on}
             if on:
                 sel = ln.tr.sel_alt
                 doc.update(course(self.af, ln.tr), dep=ln.tr.dep, arr=ln.tr.arr, phase=ln.tr.phase, sel=None if math.isnan(sel) else round(sel))
@@ -418,6 +430,7 @@ class Layers:
     def data(self, now):
         """What layers.npz holds: a header, every record's JSON, and each record's fix for picking an area."""
         fc, af = self.fc, self.af
+        fc.anon.roll(now)
         line_max = fc.observed_max_s(now)
         on = self.links.on_route(now)
         faa = list(self.faa.published(now, line_max))
@@ -442,13 +455,13 @@ class Layers:
             if r.geo is not None:
                 geos[froute[-1]] = r.geo
         t = np.arange(af.ErrorModel.NBINS)
-        head = {"generated": round(now, 1), "max_age_s": af.MAX_STALE_S, "line_max_s": round(line_max, 1),
+        head = {"generated": round(now, 1), "anonymous": True, "max_age_s": af.MAX_STALE_S, "line_max_s": round(line_max, 1),
                 "sigma_step_s": af.ErrorModel.BIN_S,
                 "sigma": {p: [round(float(v), 2) for v in np.sqrt(fc.err.curve(p)[t])] for p in af.PHASES},
                 "radar_age_s": {p: round(v, 1) for p, v in fc.radar_ages.items()},
                 "adsb_credit": fc.credit()}            # feed_server.py moves it to "attribution"
         rows = [r for _, r in faa] + [r for _, r in adsb]
-        return {"head": head, "faa": [r.js for _, r in faa], "adsb": [r.js for _, r in adsb], "hex": [hx for hx, _ in adsb],
+        return {"head": head, "faa": [r.js for _, r in faa], "adsb": [r.js for _, r in adsb], "hex": [r.id for _, r in adsb],
                 "links": links, "partner": np.array(partner, np.int32), "froute": froute, "lroute": lroute,
                 "routes": {k: self._points(g) for k, g in geos.items()},
                 "pos": np.array([(r.t, r.lat, r.lon, r.gs) for r in rows], float).reshape(len(rows), 4)}

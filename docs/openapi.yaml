@@ -55,30 +55,21 @@ paths:
       summary: Every aircraft in the feed
       parameters: [{$ref: '#/components/parameters/path'}, {$ref: '#/components/parameters/lead'}]
       responses: *traffic
-  /v2/hex/{hex}:
+  /v2/id/{id}:
     get:
-      operationId: getAircraftByHex
-      summary: Aircraft by ICAO 24-bit address
+      operationId: getAircraftById
+      summary: Aircraft by MSCLO id, which changes at 4 am Eastern every day
       parameters:
-        - {name: hex, in: path, required: true, description: One or more separated by commas (up to 100), schema: {type: string, pattern: '^[0-9a-fA-F,]{6,}$'}}
+        - {name: id, in: path, required: true, description: One or more separated by commas (up to 100), schema: {type: string, pattern: '^[0-9a-fA-F,]{6,}$'}}
         - {$ref: '#/components/parameters/path'}
         - {$ref: '#/components/parameters/lead'}
       responses: *traffic
   /v2/callsign/{callsign}:
     get:
       operationId: getAircraftByCallsign
-      summary: Aircraft by callsign
+      summary: Aircraft by airline callsign
       parameters:
         - {name: callsign, in: path, required: true, description: One or more separated by commas (up to 100), schema: {type: string, pattern: '^[A-Za-z0-9,]{2,}$'}}
-        - {$ref: '#/components/parameters/path'}
-        - {$ref: '#/components/parameters/lead'}
-      responses: *traffic
-  /v2/reg/{registration}:
-    get:
-      operationId: getAircraftByRegistration
-      summary: Aircraft by registration
-      parameters:
-        - {name: registration, in: path, required: true, description: One or more separated by commas (up to 100), schema: {type: string, pattern: '^[A-Za-z0-9,-]{2,}$'}}
         - {$ref: '#/components/parameters/path'}
         - {$ref: '#/components/parameters/lead'}
       responses: *traffic
@@ -254,19 +245,18 @@ components:
     Aircraft:
       type: object
       description: Fields are left out when unknown
-      required: [type, lat, lon, alt_baro, seen, seen_pos]
+      required: [id, type, lat, lon, alt_baro, seen, seen_pos]
       properties:
-        hex: {type: string}
+        id: {type: string, pattern: '^[0-9a-f]{16}$', description: Anonymous. Changes at 4 am Eastern every day}
+        hex: {type: string, description: "The same as id, for clients that expect this field. Not an ICAO address. Missing for aircraft known only from FAA data"}
         type: {type: string, enum: [forecast, observed]}
-        flight: {type: string}
-        r: {type: string}
+        flight: {type: string, description: "Airline-style callsigns only"}
         t: {type: string}
         desc: {type: string}
-        ownOp: {type: string}
         category: {type: string}
-        squawk: {type: string}
+        squawk: {type: string, enum: ['7500', '7600', '7700'], description: Emergency codes only}
         emergency: {type: string}
-        flags: {type: array, items: {type: string, enum: [military, interesting, pia]}}
+        flags: {type: array, items: {type: string, enum: [military, interesting]}}
         lat: {type: number}
         lon: {type: number}
         alt_baro: {oneOf: [{type: integer}, {type: string, enum: [ground]}]}

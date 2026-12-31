@@ -108,12 +108,12 @@ export class Traffic {
       const pts = c?.route && this.routes.get(c.route);
       return { rec, fix, src, course: c, phase: c?.phase ?? rec.phase, way: pts ? wayAhead(fix, pts, c.next) : null };
     };
-    const flights = new Map(doc.faa.map(f => [f.flight, track(f, f.fix, "radar", f)]));
+    const flights = new Map(doc.faa.map(f => [f.id, track(f, f.fix, "radar", f)]));
     this.list = doc.adsb.map(a => {
-      const link = doc.links[a.hex], fix = [...a.fix];
+      const link = doc.links[a.id], fix = [...a.fix];
       if (link?.on && fix[SEL] == null && link.sel != null) fix[SEL] = link.sel;      // the FAA's assigned altitude
-      const mine = track(a, fix, "adsb", link?.on ? link : null), radar = link && flights.get(link.flight);
-      if (link) flights.delete(link.flight);              // one aircraft, not two
+      const mine = track(a, fix, "adsb", link?.on ? link : null), radar = link && flights.get(link.faa);
+      if (link) flights.delete(link.faa);              // one aircraft, not two
       return { rec: a, link, mine, radar };
     });
     for (const f of flights.values()) this.list.push({ rec: f.rec, link: null, mine: null, radar: f });

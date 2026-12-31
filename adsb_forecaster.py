@@ -58,6 +58,7 @@ Files
   swim_plans.json        flight plan cache (written by swim_ingest.py)
   last_request.json      when the last adsb.lol request went out and today's counts, written before each request
   demand.json            read only: which circles are being viewed (written by feed_server.py)
+  id_salt.json           today's secret salt for the public ids (see anon.py)
   ladd_log.jsonl, ladd_stats.json   what was dropped from the FAA data because of the LADD list (see ladd.py)
   status.json            aircraft counts and queries over the last 24 hours, error model figures (written every
                          minute; feed_server.py shows it at /status)
@@ -75,6 +76,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from circles import HUB_CENTERS, TERMINAL_RADIUS_NM, CIRCLES, LAYOUT, read_demand
+import anon
 from ladd import LaddGate
 import adsbitalia
 import layers as layers_mod
@@ -738,7 +740,7 @@ def forecast_landing(tr: Track, rw: Runways, dep="", arr=""):
 
 
 N_NUMBER = re.compile(r"N[1-9][0-9]{0,4}[A-Z]{0,2}")
-AIRLINE_CALL = re.compile(r"[A-Z]{3}[0-9][0-9A-Z]{0,4}")
+AIRLINE_CALL = anon.AIRLINE_CALL
 
 
 try:                                     # optional: a faster JSON encoder for the feed header
@@ -804,6 +806,11 @@ class AircraftInfo:
     @classmethod
     def flag_names(cls, flags):
         return [n for b, n in cls.FLAG_BITS.items() if flags and int(flags) & b] or None
+
+    @staticmethod
+    def public_flags(names):
+        """Without the two that say the owner doesn't want to be identified."""
+        return [f for f in names or [] if f not in ("ladd", "pia")] or None
 
     def get(self, hx):
         return self.db.get(hx, {})
@@ -1184,7 +1191,10 @@ class Forecaster:
         self.call_hex: dict[str, tuple] = {}   # callsign -> (hex, time), learned from ADS-B
         self.db = None                         # AircraftDB, set by run()
         self.runways = runways or Runways(swim.cfg["nasr_dir"] if swim is not None else "nasr")
+        self.anon = anon.Anonymizer(clock=clock)   # makes the public ids; given a file to keep its salt in at startup
         self.adsb_only = None if isinstance(self, AdsbOnly) else AdsbOnly(clock)     # the listed aircraft
+        if self.adsb_only is not None:
+            self.set_anon(self.anon)
         self.show_listed = SHOW_LISTED         # publish them, from ADS-B alone
         self.layers = None if isinstance(self, AdsbOnly) else layers_mod.Layers(self, sys.modules[__name__])    # the MSCLO Traffic feed
         self.layers_path = ""                  # where to write it, set at startup
@@ -1239,6 +1249,14 @@ class Forecaster:
             reg = (ident.get("r") or "").replace("-", "").upper()
             u = self.uids[tr.hex] = f"{tr.hex}-{reg or '?'}-{ident.get('t') or '?'}"
         return u
+
+    def public_call(self, flight, reg):
+        """The call sign as published: None when it could be a registration."""
+        return anon.public_call(flight, reg)
+
+    def set_anon(self, a):
+        """The same ids on both sides."""
+        self.anon = self.adsb_only.anon = a
 
     # -- two aircraft under one ICAO address
     def _claim(self, hx, flight, src) -> int:
@@ -1859,14 +1877,19 @@ class Forecaster:
                 continue
             if not r.get("forecast") and r.get("age_s", 0) > observed_max:
                 continue                                   # no FAA data and no recent report: not shown
-            q = {k: v for k, v in r.items() if k not in ("fix", "source", "known")}
-            q["flags"] = [f for f in (q.get("flags") or []) if f != "ladd"] or None
+            q = {k: v for k, v in r.items() if k not in ("fix", "source", "known", "reg")}
+            q["id"] = self.anon.id(r["id"])
+            q["hex"] = q["id"] if r.get("hex") else None
+            q["flight"] = self.public_call(r.get("flight"), r.get("reg"))
+            q["squawk"] = anon.public_squawk(r.get("squawk"))
+            q["flags"] = AircraftInfo.public_flags(q.get("flags"))
             pub.append(q)
         return pub
 
     def public_doc(self, now, lead_s, snap):
         """public_positions.json: put together from the two sides like feed_data."""
         omax = self.observed_max_s(now)
+        self.anon.roll(now)
         pub = self.public_snapshot(snap, omax)
         if self.show_listed:
             pub += self.adsb_only.public_snapshot(self.adsb_only.snapshot(now, lead_s), omax)
@@ -1877,11 +1900,12 @@ class Forecaster:
         listed aircraft, then, only if show_listed is on, the listed ones from adsb_only."""
         self._strip_listed()                               # any that turned out to be listed since the last look
         omax = self.observed_max_s(now)
+        self.anon.roll(now)
         meta, P, S = self._feed_arrays(now, omax)
         if self.show_listed:
             m2, P2, S2 = self.adsb_only._feed_arrays(now, omax)
             meta, P, S = meta + m2, np.concatenate([P, P2]), np.concatenate([S, S2])
-        head = {"generated": now, "leads": list(FEED_LEADS), "max_stale": MAX_STALE_S, "path_max": PATH_MAX_S,
+        head = {"generated": now, "anonymous": True, "leads": list(FEED_LEADS), "max_stale": MAX_STALE_S, "path_max": PATH_MAX_S,
                 "observed_max": round(omax, 1),
                 "attribution": self.credit() + ". Forecast positions only where FAA route data exists; "
                                "otherwise last reported positions. Not for navigation.",
@@ -1894,7 +1918,7 @@ class Forecaster:
         30 min ahead. Returns (per-aircraft details, P[n, leads, 3] = lat/lon/alt, S[n, leads] = sigma NM)."""
         trs = []
         recs = []
-        listing = self.gate.version if self.gate is not None else None
+        listing = (self.gate.version if self.gate is not None else None, self.anon.version)
         for tr in self.tracks.values():
             if now - tr.t > MAX_STALE_S or now > tr.end + LANDED_GRACE_S:
                 continue
@@ -1908,13 +1932,14 @@ class Forecaster:
                 flags = AircraftInfo.flag_names(inf.get("dbFlags"))
                 rec = {"hex": tr.hex, "reg": inf.get("r"), "flight": tr.flight, "flags": flags, "known": inf["known"]}
                 fc = self.has_faa_path(tr)
+                i = self.anon.id(self.uid(tr, inf))
                 m = None if self.blocked(rec) else {
-                    "id": self.uid(tr, inf),
-                    "hex": None if tr.hex.startswith("~") else tr.hex,
-                    "flight": tr.flight or None, "r": inf.get("r"), "t": inf.get("t"), "desc": inf.get("desc"),
-                    "ownOp": inf.get("ownOp"), "squawk": inf.get("squawk"), "category": inf.get("category"),
-                    "emergency": inf.get("emergency"),
-                    "flags": [f for f in (flags or []) if f != "ladd"] or None,
+                    "id": i,
+                    # Not an ICAO address: clients written for adsb.lol's format skip aircraft without this field
+                    "hex": None if tr.hex.startswith("~") else i,
+                    "flight": self.public_call(tr.flight, inf.get("r")), "t": inf.get("t"), "desc": inf.get("desc"),
+                    "squawk": anon.public_squawk(inf.get("squawk")), "category": inf.get("category"),
+                    "emergency": inf.get("emergency"), "flags": AircraftInfo.public_flags(flags),
                     "gs": round(tr.gs, 1), "track": round(tr.trk, 1), "vr": round(tr.vr), "ground": tr.on_ground,
                     "phase": tr.phase, "route": fc, "age": 0.0, "dep": tr.dep or None, "arr": tr.arr or None,
                     # fc: forecast along FAA route data. False: "p" holds the last real position at every lead.
@@ -2520,6 +2545,10 @@ class AdsbOnly(Forecaster):
         """Listed aircraft are all there are here; whether any are published is up to Forecaster.show_listed."""
         return False
 
+    def public_call(self, flight, reg):
+        """Always left out, even an airline-style one."""
+        return None
+
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -2529,6 +2558,7 @@ if __name__ == "__main__":
     ap.add_argument("--layers", default="layers.npz", help="MSCLO Traffic feed read by feed_server.py (see layers.py); empty string = none")
     ap.add_argument("--status", default="status.json",
                     help="status for feed_server.py's /status page, written every minute; empty string = none")
+    ap.add_argument("--salt", default="id_salt.json", help="where the secret salt of the public ids is kept across restarts; empty string = memory only")
     ap.add_argument("--info", default="aircraft_info.json", help="per-aircraft details file (keyed by hex)")
     ap.add_argument("--lead", type=float, default=0.0, help="report positions this many seconds ahead")
     ap.add_argument("--min-interval", type=float, default=MIN_INTERVAL_S,
@@ -2566,6 +2596,7 @@ if __name__ == "__main__":
         logging.warning("swim_ingest.py not found: SWIM features disabled")
     fc = Forecaster(swim=swim, min_interval=args.min_interval, gate=gate, italia=adsbitalia.from_env())
     fc.layers_path = args.layers
+    fc.set_anon(anon.Anonymizer(args.salt or None))
     fc.query_jitter_nm, fc.time_jitter = max(0.0, args.jitter_nm), max(0.0, args.time_jitter)
     fc.budget.limit, fc.demand_path = max(0, args.daily_budget), args.demand
     fc.use_box, fc.box_every_s = not args.no_box, max(0.0, args.box_every)

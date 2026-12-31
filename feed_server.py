@@ -20,7 +20,9 @@ Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
   /v2/point/{lat}/{lon}/{nm}            same, short form
   /v2/box/{south}/{north}/{west}/{east} aircraft inside a lat/lon box
   /v2/all                               every aircraft (lower 48)
-  /v2/hex/{hex}  /v2/callsign/{cs}  /v2/reg/{reg}
+  /v2/id/{id}  /v2/callsign/{cs}        by MSCLO id (also under the older /v2/hex/) or airline call sign. There are no registrations or
+                                        ICAO addresses in the feed, only ids that change at 4 am Eastern every day (anon.py),
+                                        and /v2/reg/ answers 410
   /v2/traffic/{lat}/{lon}/{nm}           each aircraft's last fix, speed and route, for the client to work out where it is at
   /v2/traffic/all                        any moment (https://msclo.arkturis.com/apidocs#msclo-traffic; layers.py). FAA and ADS-B records are kept apart.
                                         ?routes=0 leaves the routes out
@@ -67,7 +69,7 @@ these paths too (see the deployment notes). Distances ("dst"/"dir") are measured
 the rounded point; clients should compute exact geometry from their own position.
 
 Demand: every traffic request counts the same, whoever sends it. A /v2/point, /v2/lat or /v2/box request
-adds one count to the circle its (rounded) centre falls in; /v2/all and the hex/callsign/reg lookups carry no
+adds one count to the circle its (rounded) centre falls in; /v2/all and the id/callsign lookups carry no
 location, so their one count is spread evenly over every circle. The counts go to demand.json, which tells
 adsb_forecaster.py whether and where to poll. Only circle names and times are kept.
 
@@ -133,7 +135,7 @@ class Feed:
         self.fc = np.zeros(0, bool)
         self.observed_max = OBSERVED_MAX_S
         self.arrive = np.zeros(0)
-        self.by_hex, self.by_call, self.by_reg = {}, {}, {}
+        self.by_id, self.by_call = {}, {}
 
     def refresh(self):
         best = None
@@ -173,10 +175,11 @@ class Feed:
                 meta = [{k: v for k, v in a.items() if k not in ("p", "s")} for a in ac]
         except (OSError, ValueError, KeyError, EOFError):
             return                         # writer is mid-replace; try again next request
+        if not doc.get("anonymous"):
+            return                         # written before ids were anonymous (anon.py): it names aircraft, so it's never served
         self.path = path
-        by_hex = {a["hex"]: i for i, a in enumerate(meta) if a.get("hex")}
+        by_id = {a["id"]: i for i, a in enumerate(meta) if a.get("id")}
         by_call = {a["flight"].strip().upper(): i for i, a in enumerate(meta) if a.get("flight")}
-        by_reg = {a["r"].upper(): i for i, a in enumerate(meta) if a.get("r")}
         with self.lock:
             self.mtime = m
             self.gen = float(doc.get("generated", m))
@@ -198,7 +201,7 @@ class Feed:
                 self.fc = np.array([bool(a.get("fc", True)) for a in meta])
                 self.arrive = np.array([a["arrive"] if a.get("arrive") is not None else np.inf for a in meta], float)
             self.observed_max = float(doc.get("observed_max", OBSERVED_MAX_S))
-            self.by_hex, self.by_call, self.by_reg = by_hex, by_call, by_reg
+            self.by_id, self.by_call = by_id, by_call
 
     def at(self, elapsed, lead=0.0):
         """Interpolated (lat, lon, alt, sigma, valid) for every aircraft, lead seconds after now, which is elapsed seconds
@@ -248,6 +251,8 @@ class Tracks:
                     d = json.loads(z["text"].tobytes())
                     d["partner"], d["pos"] = z["partner"], z["pos"]
                 d["credit"] = {**TRACKS_CREDIT, "adsb": d["head"].pop("adsb_credit", TRACKS_CREDIT["adsb"])}
+                if not d["head"].pop("anonymous", False):
+                    return          # written before ids were anonymous (anon.py): never served
                 now = time.time()
                 routes = {k: v for k, v in self.routes.items() if now - v[1] <= self.ROUTES_KEPT_S}
                 routes.update((k, (js, now)) for k, js in d["routes"].items())
@@ -323,7 +328,7 @@ def build(feed: Feed, sel, lead, want_path, center=None):
             # observed aircraft: seen_pos is the true age of the position now (lead doesn't move them)
             seen = float(feed.age[i] + max(dt if fc else t0 - feed.gen, 0))
             rec = {"id": m.get("id"), "hex": m.get("hex"), "type": "forecast" if fc else "observed", "flight": m.get("flight"),
-                   "r": m.get("r"), "t": m.get("t"), "desc": m.get("desc"), "ownOp": m.get("ownOp"),
+                   "t": m.get("t"), "desc": m.get("desc"),
                    "squawk": m.get("squawk"), "category": m.get("category"), "emergency": m.get("emergency"),
                    "lat": round(float(lat[i]), 5), "lon": round(float(lon[i]), 5),
                    "alt_baro": "ground" if feed.ground[i] else int(alt[i]),
@@ -379,9 +384,9 @@ ROUTES = [
     (re.compile(r"^/v2/maps/us/([a-z0-9\-]+)/?$"), "maps"),
     (re.compile(rf"^/v2/storms/{NUM}/{NUM}/{NUM}/?$"), "storms"),
     (re.compile(r"^/v2/all/?$"), "all"),
-    (re.compile(r"^/v2/hex/([0-9a-fA-F,]{6,})/?$"), "hex"),
+    (re.compile(r"^/v2/(?:id|hex)/([0-9a-fA-F,]{6,})/?$"), "id"),
     (re.compile(r"^/v2/callsign/([A-Za-z0-9,]{2,})/?$"), "callsign"),
-    (re.compile(r"^/v2/reg/([A-Za-z0-9\-,]{2,})/?$"), "reg"),
+    (re.compile(r"^/v2/reg/"), "reg"),
     (re.compile(r"^/health/?$"), "health"),
     (re.compile(r"^/v2/status/?$"), "status"),
     (re.compile(r"^/status/?$"), "statuspage"),
@@ -393,6 +398,8 @@ def request_type(kind, path, m):
     """The type a request is counted as on the status page: the endpoint, never anything in it."""
     if kind == "point":
         return "circle" if path.startswith("/v2/lat/") else "point"
+    if kind == "id":
+        return "hex"                    # the name its counts have always had
     if kind == "traffic":
         return "traffic" if m.groups() else "traffic-all"
     if kind == "cloud3d":
@@ -504,6 +511,8 @@ class Handler(BaseHTTPRequestHandler):
                               {"aircraft": feed.n, "feed_age_s": None if age is None else round(age, 1),
                                "leads": feed.leads.tolist(),
                                "requests_24h": self.counter.doc()["day"] if self.counter else None}, max_age=0)
+        if kind == "reg":
+            return self._send(410, {"msg": "MSCLO no longer has registrations or ICAO addresses: aircraft have an id that changes every day"})
         if kind in ("traffic", "routes"):
             return self._tracks(kind, m, q)
         if kind == "clouds":
@@ -621,8 +630,8 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._wanted_anywhere()
             vals = [v.strip().upper() for v in m.group(1).split(",") if v.strip()][:100]
-            index = {"hex": feed.by_hex, "callsign": feed.by_call, "reg": feed.by_reg}[kind]
-            if kind == "hex":
+            index = {"id": feed.by_id, "callsign": feed.by_call}[kind]
+            if kind == "id":
                 vals = [v.lower() for v in vals]
             want = {index[v] for v in vals if v in index}
             key = (kind, tuple(sorted(vals)))

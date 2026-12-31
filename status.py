@@ -30,7 +30,7 @@ TRAFFIC_TYPES = ("point", "circle", "box", "all", "hex", "callsign", "reg", "tra
 MSCLO_TYPES = ("clouds", "clouds-us", "clouds-3d", "frames", "frame", "storms-us", "storms", "maps", "weather")
 OTHER_TYPES = ("health", "status", "unknown")
 TYPE_NAMES = {"point": "Point (/v2/point)", "circle": "Circle (/v2/lat/lon/dist)", "box": "Box", "all": "All aircraft",
-              "hex": "By hex", "callsign": "By callsign", "reg": "By registration",
+              "hex": "By MSCLO id", "callsign": "By callsign", "reg": "By registration (gone)",
               "traffic": "MSCLO Traffic near a point", "traffic-all": "MSCLO Traffic, all aircraft", "routes": "MSCLO Traffic routes",
               "clouds": "Airport clouds near a point", "clouds-us": "3D clouds, whole country", "clouds-3d": "3D clouds near a point",
               "frames": "Loop index", "frame": "Loop picture", "storms-us": "Radar, whole country", "storms": "Radar near a point",

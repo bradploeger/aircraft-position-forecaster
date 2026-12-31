@@ -20,7 +20,6 @@ through `https://msclo.arkturis.com`. The old address, `https://ads-b.arkturis.c
 | `status.py` | The status page for the forecaster and MSCLO, served by `feed_server.py` at `/status` |
 | `circles.py` | The 21 query circles, the 19 hub terminal areas, and the demand file shared by the other two |
 | `feed_server.py` | HTTP API over `feed.npz`, in the adsb.lol v2 format (`/v2/point/...`, `/v2/box/...`, `/v2/all`, `/v2/hex/...`, `/health`; `?path=1`, `?lead=`) |
-| `area.py` | The area the weather covers: the lower 48 and at least 200 miles into Canada and Mexico. The aircraft still stop at the lower 48 |
 | `clouds.py` | Airport cloud reports from the National Weather Service, for SkyTag's "above clouds" check. Run it on its own to test the download |
 | `satclouds.py` | Live cloud cover by height band from the GOES-East satellite, added to the cloud reports. Needs h5py. Run it on its own to test the download |
 | `storms.py` | 3D weather radar from the National Weather Service's MRMS mosaic, for the website's 3D views. Run it on its own to test the download |
@@ -29,6 +28,7 @@ through `https://msclo.arkturis.com`. The old address, `https://ads-b.arkturis.c
 | `rainfall.py` | The last 24 hours of rain and melted snow: radar corrected with about 7,000 gauges, scored by `tools/score_rain.py` |
 | `forecast.py` | The next two days at the ground from the GFS model, every 3 hours, for the point report. About 340 MB of downloads a day; `--no-forecast` turns it off |
 | `point.py` | The weather at a point, `/v2/weather/{lat}/{lon}`: every MSCLO product read at one place, with radar at each height. An estimate, and every answer says so |
+| `area.py` | The area the weather covers: the lower 48 and at least 200 miles into Canada and Mexico. The aircraft still stop at the lower 48 |
 | `tools/score_clouds.py` | Scores moving the clouds: still, measured motion, winds aloft and the GFS model, against the satellite pictures 15 minutes to 3 hours later |
 | `units.py` | The point report's values by category, each in every unit (milli-electronvolts and Beaufort too): `category` in `/v2/weather` |
 | `tools/score_point.py` | Scores the point report against airports held back from it, the weather they saw, aircraft reports, and any other network's stations given as a CSV |

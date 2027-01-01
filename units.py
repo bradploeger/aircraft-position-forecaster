@@ -86,6 +86,8 @@ def categories(doc):
     if doc.get("rainfall"):
         r = doc["rainfall"]
         put("rainfall", "surface", {**rain(r["rain_24h_in"]), "hours": 24, "mostly_snow": r["mostly_snow"]})
+    if doc.get("vapor"):
+        put("vapor", "surface", {"mm": doc["vapor"]["pw_mm"], "in": doc["vapor"]["pw_in"]})
     for part, ft in (("ground_msl", doc.get("elev_ft")), ("ceiling_agl", sky.get("ceiling_ft_agl")), ("pressure_altitude", s.get("pressure_altitude_ft")),
                      ("density_altitude", s.get("density_altitude_ft")), ("density_altitude_dry", s.get("density_altitude_dry_ft"))):
         if ft is not None:

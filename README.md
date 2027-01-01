@@ -26,6 +26,7 @@ through `https://msclo.arkturis.com`. The old address, `https://ads-b.arkturis.c
 | `storms.py` | 3D weather radar from the National Weather Service's MRMS mosaic, for the website's 3D views. Run it on its own to test the download |
 | `tempmodel.py`, `data/temperature-model.json` | Our own model of how temperature changes with the ground, for the temperature-at-elevation map, and its weights |
 | `maps.py`, `aloft.py` | The national surface maps from airport reports (temperature, wind, visibility and the rest), and winds aloft from the GFS model |
+| `vapor.py` | Water vapor overhead (precipitable water) from GOES-East and GOES-West where it's clear, and the GFS model elsewhere. Needs h5py and eccodes. Run it on its own to test the downloads |
 | `rainfall.py` | The last 24 hours of rain and melted snow: radar corrected with about 7,000 gauges, scored by `tools/score_rain.py` |
 | `forecast.py` | The next two days at the ground from the GFS model, every 3 hours, for the point report. About 340 MB of downloads a day; `--no-forecast` turns it off |
 | `point.py` | The weather at a point, `/v2/weather/{lat}/{lon}`: every MSCLO product read at one place, with radar at each height. An estimate, and every answer says so |
@@ -244,7 +245,7 @@ The weather covers a box from 22.5 to 52.5 N and 129.5 to 62.5 W (`area.py`), so
 | Pressure, visibility | everywhere but 4% | everywhere but 16% |
 | Clouds from satellites | everywhere but 1%, near 51 N in Ontario | everywhere |
 | Radar | nearly everywhere: Canada's radars are in the mosaic | only near the border |
-| Forecast, winds aloft | everywhere | everywhere |
+| Forecast, winds aloft, water vapor | everywhere | everywhere |
 
 A part that isn't there is left out of the point report and named in `missing`. That includes the radar: no radar isn't the same as no rain.
 Many of Canada's stations report only temperature, dew point and wind. At 41 Canadian airports held back that evening (`tools/score_point.py`) the
@@ -283,6 +284,22 @@ MSCLO_S3_SECRET_KEY=...
 ```
 
 The key needs read and write access to the bucket. The server turns on CORS for the bucket when it starts.
+
+## Water vapor
+
+`vapor.py` maps how much water vapor is in the air overhead, as precipitable water, every 15 minutes: `/v2/maps/us/water-vapor`, and
+`vapor` in the point report. GOES-East and GOES-West measure it where the sky is clear. Under cloud, and where the satellites' quality flag
+isn't good, it's the GFS model's, and every cell says which. The two aren't adjusted to each other, so a step at a cloud's edge isn't always real.
+It keeps going on either one alone. It needs h5py for the satellites and eccodes for the model; `--no-vapor` turns it off.
+
+The point report also turns it into the zenith wet delay: how much the vapor slows a GPS signal from straight overhead, as a distance. That's
+Bevis et al.'s formula with the temperature at the ground, about 6.5 mm for each mm of water. For a satellite lower in the sky, multiply by
+about 1 / sin(elevation). The map's cells are about 10 km wide and most vapor is in the lowest few km, so above about 15 degrees a signal passes
+through the vapor within a cell or two: the map can't tell one satellite's direction from another's. When corrections come from a base
+station close by, both ends have nearly the same delay and it cancels, so this matters most far from one.
+
+The satellite part hasn't been scored against weather balloons yet, and was written against the documented file layout, with made-up files in the
+tests. After the first update, run `venv/bin/python vapor.py` on the server: it prints the share from satellites and how far they are from the model.
 
 ## Temperature at elevation
 
@@ -363,7 +380,7 @@ answer for 250 NM, against 25 ms for `/v2/point?path=1`; and 7 ms for the client
   1, 5, 10 and 15 minutes per flight phase, the route-following comparison, and radar error with its
   equivalent ADS-B age. The 24-hour logs are saved with the forecaster's state, so they survive restarts.
 - **MSCLO**, from the products `feed_server.py` builds: airport reports, satellite cloud layers, radar,
-  3D clouds and their loop, surface maps, winds aloft and object storage uploads. For each: status (OK,
+  3D clouds and their loop, surface maps, winds aloft, water vapor and object storage uploads. For each: status (OK,
   behind, failing, idle when it's only built while someone is watching), data time and age, builds in the
   last 24 hours (counted from when `feed_server.py` started), size and notes.
 

@@ -11,6 +11,7 @@ Nothing is downloaded for a request. The newest pictures this server already has
   radar      storms.py: the strongest echo at each height straight up from the point
   aloft      aloft.py: wind and temperature at seven heights, from the GFS model
   rainfall   rainfall.py: rain and melted snow over the last 24 hours, from radar corrected with gauges
+  vapor      vapor.py: the water vapor overhead, from GOES satellites where it's clear and the GFS model elsewhere
   forecast   forecast.py: the next two days at the ground, every 3 hours, from the GFS model. The rest is all now
 
 Everything here is an estimate between places that were measured, and can be wrong: every answer says so in "notice".
@@ -346,7 +347,7 @@ def summary(doc):
     return ". ".join(out) + "." if out else ""
 
 
-def report(lat, lon, clouds=None, surface_maps=None, cloud3d=None, storms=None, aloft=None, forecast=None, rainfall=None, now=None):
+def report(lat, lon, clouds=None, surface_maps=None, cloud3d=None, storms=None, aloft=None, forecast=None, rainfall=None, now=None, vapor=None):
     """The report for an already rounded point, or None outside the area covered (area.py)."""
     now = time.time() if now is None else now
     if not area.inside(lat, lon):
@@ -362,6 +363,7 @@ def report(lat, lon, clouds=None, surface_maps=None, cloud3d=None, storms=None, 
     parts["aloft"] = winds(lat, lon, aloft.gz, ground) if aloft is not None and aloft.gz is not None else None
     parts["forecast"] = forecast.at(lat, lon, ground, now, cover_ahead(lat, lon, vol, ground, moving, now) if vol is not None and moving is not None and moving.dy is not None else None) if forecast is not None and forecast.steps else None
     parts["rainfall"] = rainfall.at(lat, lon) if rainfall is not None else None      # never "loading": a new hour can take many minutes
+    parts["vapor"] = vapor.at(lat, lon, (parts["surface"] or {}).get("temp_f")) if vapor is not None else None
     if surface_maps is not None and not surface_maps.gz:
         loading.append("surface")
     if cloud3d is not None and vol is None and not cloud3d.error:
@@ -372,6 +374,8 @@ def report(lat, lon, clouds=None, surface_maps=None, cloud3d=None, storms=None, 
         loading.append("aloft")
     if forecast is not None and not forecast.steps:
         loading.append("forecast")
+    if vapor is not None and vapor.gz is None:
+        loading.append("vapor")
     doc = {"lat": lat, "lon": lon, "elev_ft": ground, "now": int(now), "summary": "", "notice": maps.NOTICE,
            **{k: v for k, v in parts.items() if v is not None}, "missing": [k for k, v in parts.items() if v is None], "loading": loading,
            "attribution": "NOAA/NWS (METARs, MRMS radar, GOES-East/West, GFS)."}

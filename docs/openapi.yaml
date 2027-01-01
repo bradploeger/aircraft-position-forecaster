@@ -135,10 +135,10 @@ paths:
   /v2/maps/us/{name}:
     get:
       operationId: getMapUs
-      summary: A national map of the weather at the ground, winds aloft or 24-hour rainfall (binary; see the API guide)
+      summary: A national map of the weather at the ground, winds aloft, 24-hour rainfall or water vapor (binary; see the API guide)
       description: Extrapolated by a model from nearby data, so it may be incorrect. Show the header's notice wherever people see the map. Read the grid (nx, ny, north, west) from the header, since the area can change.
       parameters:
-        - {name: name, in: path, required: true, description: Which map, schema: {type: string, enum: [temp, temp-elevation, feels-like, feel, hug, dew-point, humidity, visibility, pressure, wind, winds-aloft, rain-24h, rain-24h-radar]}}
+        - {name: name, in: path, required: true, description: Which map, schema: {type: string, enum: [temp, temp-elevation, feels-like, feel, hug, dew-point, humidity, visibility, pressure, wind, winds-aloft, rain-24h, rain-24h-radar, water-vapor]}}
       responses:
         '200': {description: "A 4-byte little-endian length, a JSON header, then one byte per cell for each plane", content: {application/octet-stream: {schema: {type: string, format: binary}}}}
         '404': {$ref: '#/components/responses/Error'}
@@ -298,12 +298,22 @@ components:
         aloft: {type: object, description: Wind and temperature at seven levels}
         forecast: {type: object, description: "The next 48 hours at the ground, every 3 hours, from the GFS model"}
         rainfall: {type: object, description: Rain and melted snow over the last 24 hours}
+        vapor:
+          type: object
+          description: The water vapor in all the air above the point
+          required: [pw_mm, pw_in, source, zenith_wet_delay_m, time]
+          properties:
+            pw_mm: {type: number, description: 'Precipitable water: how deep the vapor would be as liquid, in mm'}
+            pw_in: {type: number, description: The same in inches}
+            source: {type: string, enum: [satellite, model], description: 'satellite (GOES) where the sky was clear enough, otherwise model (GFS)'}
+            zenith_wet_delay_m: {type: number, description: 'Estimated delay the vapor adds to a GPS or other GNSS signal from straight overhead, in meters'}
+            time: {type: string, format: date-time, description: When the satellite scan started or the model hour it's from}
         category:
           type: object
           description: "The same values by category (temp, wind, pressure, ...), each in every unit. The parts are surface, alt (heights going up) and forecast (times). See Every unit in the API guide."
           additionalProperties: {type: object}
-        missing: {type: array, items: {type: string, enum: [surface, sky, radar, aloft, forecast, rainfall]}}
-        loading: {type: array, items: {type: string, enum: [surface, sky, radar, aloft, forecast]}}
+        missing: {type: array, items: {type: string, enum: [surface, sky, radar, aloft, forecast, rainfall, vapor]}}
+        loading: {type: array, items: {type: string, enum: [surface, sky, radar, aloft, forecast, vapor]}}
         attribution: {type: string}
     Clouds:
       type: object

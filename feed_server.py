@@ -49,7 +49,8 @@ Endpoints (all GET, JSON, CORS enabled, gzip when accepted)
                                         every 6 hours: wind and temperature at seven levels, see aloft.py).
                                         503 until the first maps are built. Also rain-24h, the last 24 hours of rain and melted
                                         snow from radar corrected with gauges, and rain-24h-radar, radar alone (every hour, see
-                                        rainfall.py)
+                                        rainfall.py), and water-vapor, the water vapor overhead from GOES satellites and the
+                                        GFS model (every 15 minutes, see vapor.py)
   /v2/weather/{lat}/{lon}               the weather at a point, read off every product above: surface, sky, radar at each
                                         height, winds aloft, a sentence or two, and the next two days. JSON; see point.py.
                                         The lower 48 and about 200 miles into Canada and Mexico (area.py)
@@ -427,6 +428,7 @@ class Handler(BaseHTTPRequestHandler):
     aloft = None
     forecast = None
     rainfall = None
+    vapor = None
     publisher = None
     watch: status.ProductWatch = None
     status_path = None                      # status.json written by adsb_forecaster.py
@@ -558,10 +560,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"msg": "bad coordinates"})
             # Rounded like every other location, and not counted as demand
             import point
-            doc = point.report(round_coord(lat), round_coord(lon), self.clouds, self.maps, self.cloud3d, self.storms, self.aloft, self.forecast, self.rainfall)
+            doc = point.report(round_coord(lat), round_coord(lon), self.clouds, self.maps, self.cloud3d, self.storms, self.aloft, self.forecast, self.rainfall, vapor=self.vapor)
             if doc is None:
                 return self._send(404, {"msg": OUTSIDE})
-            if not any(k in doc for k in ("surface", "sky", "radar", "aloft", "forecast", "rainfall")):
+            if not any(k in doc for k in ("surface", "sky", "radar", "aloft", "forecast", "rainfall", "vapor")):
                 return self._send(503, {"msg": "no weather yet", "loading": bool(doc["loading"])}, max_age=0)
             return self._send(200, doc, max_age=5 if doc["loading"] else 60)
         if kind == "maps":
@@ -572,6 +574,13 @@ class Handler(BaseHTTPRequestHandler):
                 if self.aloft.gz is None:
                     return self._send(503, {"msg": "downloading the first model run", "loading": True}, max_age=0)
                 return self._send_storms(self.aloft.gz, max_age=300)
+            if m.group(1) == "water-vapor":
+                if self.vapor is None:
+                    return self._send(503, {"msg": "water vapor is turned off on this server"}, max_age=0)
+                gz = self.vapor.gz
+                if gz is None:
+                    return self._send(503, {"msg": "waiting for a satellite scan or model run", "loading": True}, max_age=0)
+                return self._send_storms(gz, max_age=300)
             from rainfall import NAMES as RAIN
             if m.group(1) in RAIN:
                 if self.rainfall is None:
@@ -581,7 +590,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(503, {"msg": "waiting for a day of radar and gauges", "loading": True}, max_age=0)
                 return self._send_storms(gz, max_age=300)
             if m.group(1) not in NAMES:
-                return self._send(404, {"msg": "no such map; try " + ", ".join(NAMES + ("winds-aloft",) + RAIN)})
+                return self._send(404, {"msg": "no such map; try " + ", ".join(NAMES + ("winds-aloft", "water-vapor") + RAIN)})
             if self.maps is None:
                 return self._send(503, {"msg": "the surface maps are turned off on this server"}, max_age=0)
             gz = self.maps.gz.get(m.group(1))
@@ -764,6 +773,7 @@ def main():
                     "(tempmodel.py; about 100 MB of downloads a day)")
     ap.add_argument("--no-forecast", dest="forecast", action="store_false", help="don't add the two-day forecast to /v2/weather (about 340 MB of downloads a day)")
     ap.add_argument("--no-rainfall", dest="rainfall", action="store_false", help="don't make the 24-hour rainfall maps (about 110 MB of downloads a day)")
+    ap.add_argument("--no-vapor", dest="vapor", action="store_false", help="don't make the water vapor map (vapor.py)")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     memory.tune()
@@ -799,6 +809,9 @@ def main():
     if args.rainfall:
         from rainfall import Rainfall
         Handler.rainfall = Rainfall(publisher=pub).start()
+    if args.vapor:
+        from vapor import Vapor
+        Handler.vapor = Vapor(publisher=pub).start()
     if args.storms and Storms:
         Handler.storms = Storms(publisher=pub).start()
     elif args.storms:

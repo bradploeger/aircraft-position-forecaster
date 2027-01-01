@@ -158,7 +158,7 @@ def test_report_says_what_is_missing_and_that_it_may_be_wrong():
     c = Reports([station("KAAA", LAT, LON, 0.5, now)])
     st = NS(current=lambda: None, error=False)
     d = point.report(LAT, LON, c, storms=st, cloud3d=NS(current=lambda: None, error=True), now=now)
-    assert d["missing"] == ["sky", "radar", "aloft", "forecast", "rainfall"] and d["loading"] == ["radar"]
+    assert d["missing"] == ["sky", "radar", "aloft", "forecast", "rainfall", "vapor"] and d["loading"] == ["radar"]
     assert "extrapolated" in d["notice"] and "May be incorrect" in d["notice"]
     assert d["summary"] == "Visibility 0.5 miles."
     assert point.report(60.0, LON, c) is None

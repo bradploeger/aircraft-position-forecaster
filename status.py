@@ -7,7 +7,7 @@ The status page for the forecaster and MSCLO, served by feed_server.py at /statu
   all, hex, callsign, reg for traffic; clouds, 3D clouds, radar, maps and the loop for MSCLO). Only the type
   and the hour: no location, address, header or anything else about who asked. Saved to requests.json.
 - MSCLO's part comes from the products built inside feed_server.py (airport reports, satellite cloud layers,
-  radar, 3D clouds and their loop, surface maps, winds aloft, object storage). ProductWatch looks at each
+  radar, 3D clouds and their loop, surface maps, winds aloft, water vapor, object storage). ProductWatch looks at each
   every 30 s and counts a build whenever the product's data changes. Build counts start again when
   feed_server.py restarts.
 
@@ -266,6 +266,14 @@ def msclo_products(h):
         return {"stamp": r.when, "data_time": r.when, "size": sum(len(g) for g in r.gz.values()),
                 "note": f"{r.used:,} gauges, {r.dropped:,} left out" if r.when else ""}
 
+    def vapor():
+        v = getattr(h, "vapor", None)
+        if v is None:
+            return None
+        t = v.scan or v.valid
+        return {"stamp": v.built and v.built.timestamp(), "data_time": t and t.timestamp(), "size": len(v.gz or b""),
+                "note": "" if v.gz is None else "satellites and model" if v.scan and v.valid else "satellites alone" if v.scan else "model alone"}
+
     def publisher():
         p = getattr(h, "publisher", None)
         if p is None:
@@ -284,6 +292,7 @@ def msclo_products(h):
         Product("Winds aloft", aloft, 12 * 3600, about="GFS model, every 6 hours (age is from the model run)"),
         Product("Forecast", forecast, 14 * 3600, about="GFS model, two days for the point report, every 6 hours (age is from the model run)"),
         Product("24-hour rainfall", rainfall, 4 * 3600, about="MRMS radar corrected with MADIS gauges, every hour (age is from the end of the 24 hours)"),
+        Product("Water vapor", vapor, 45 * 60, about="GOES-East and GOES-West precipitable water, GFS model under cloud, every 15 minutes"),
         Product("Object storage", publisher, 3600, about="Uploads for the viewers"),
     ]
 

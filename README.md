@@ -302,8 +302,10 @@ about 1 / sin(elevation). The map's cells are about 10 km wide and most vapor is
 through the vapor within a cell or two: the map can't tell one satellite's direction from another's. When corrections come from a base
 station close by, both ends have nearly the same delay and it cancels, so this matters most far from one.
 
-The satellite part hasn't been scored against weather balloons yet, and was written against the documented file layout, with made-up files in the
-tests. After the first update, run `venv/bin/python vapor.py` on the server: it prints the share from satellites and how far they are from the model.
+Measured on the live server on one run (December 31, 2026, 7:41 PM Eastern scan): 2.2 s including the downloads, 78 KB, 39% of the map from satellites.
+Where both answer, the satellites and the model differed by 0.2 mm typically and 0.1 mm on average. That shows they're read and placed correctly,
+not how accurate they are: the satellite retrieval starts from a weather model's own moisture, so the two aren't independent. Neither has been scored against weather
+balloons yet. `venv/bin/python vapor.py` prints these numbers again.
 
 ## Temperature at elevation
 

@@ -1,10 +1,10 @@
 """
-The area MSCLO's weather covers: the lower 48 and at least 200 miles past every land border, into Canada and Mexico.
+The area MSCLO covers, weather and aircraft: the lower 48 and at least 200 miles past every land border, into Canada and Mexico.
 
 A box, in whole quarter degrees so it lines up with every grid used here (0.05, 0.1, 0.2 and the GFS model's 0.25 degree).
 Checked against the coast and border lines: land within 200 miles of the lower 48 reaches 52.2 N, 23.1 N, 128.1 W and
 63.0 W. The radar mosaic and the 3D clouds have their own, bigger box (20 to 55 N, 130 to 60 W). The aircraft
-(adsb_forecaster.py) don't: they still stop at the lower 48.
+are asked for in one request for this box (adsb_forecaster.py).
 
 If you change it, rebuild the ground elevation: tools/build_elevation.py.
 """

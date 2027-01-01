@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-ADS-B position forecaster for the lower 48 (adsb.lol v2 API + optional FAA SWIM).
+ADS-B position forecaster for the lower 48 and about 200 miles into Canada and Mexico (adsb.lol v2 API + optional FAA SWIM).
 
-- Polls the whole lower 48 in one adsb.lol request (a box query on its re-api), timed to keep the sum of
+- Polls that whole area (area.py) in one adsb.lol request (a box query on its re-api), timed to keep the sum of
   position ages as low as the daily quota allows. A position's age counts from its last ADS-B fix, or from
   its last radar fix plus the radar's equivalent age (RadarModel), since radar is worth less; between fixes it is a flight-plan or
   dead-reckoning projection. The next query goes out once the age summed over aircraft and over time since
   the last one (age-seconds) reaches a threshold, which works out to querying in proportion to the square
   root of traffic; the threshold is set from TrafficCurve so the day's quota lasts the day. adsb.lol doesn't document
   the box query, so if it stops being accepted the forecaster falls back to the circles below for an
-  hour, then tries the box again. --no-box keeps to the circles.
+  hour, then tries the box again. --no-box keeps to the circles, which cover the lower 48 only.
 - Otherwise polls adsb.lol 250 NM circles. The polling interval tunes itself (RateController):
   it speeds up slowly while requests succeed, backs off on HTTP 429, remembers the
   interval that triggered the 429, and only re-probes faster after a hold period that
@@ -77,6 +77,7 @@ import numpy as np
 
 from circles import HUB_CENTERS, TERMINAL_RADIUS_NM, CIRCLES, LAYOUT, read_demand
 import anon
+import area
 from ladd import LaddGate
 import adsbitalia
 import layers as layers_mod
@@ -89,9 +90,9 @@ except ImportError:          # SWIM module optional
 # ----------------------------------------------------------------------------- config
 API_URL = "https://api.adsb.lol/v2/lat/{lat:.4f}/lon/{lon:.4f}/dist/{r}"
 BOX_URL = "https://api.adsb.lol/re-api/?box={s},{n},{w},{e}&jv2"   # undocumented, but answers like the v2 API
-BOX = (24.0, 50.0, -125.0, -66.0)      # south, north, west, east: the lower 48
+BOX = (area.SOUTH, area.NORTH, area.WEST, area.EAST)   # the lower 48 and 200 miles into Canada and Mexico, as the weather
 BOX_RETRY_S = 3600.0                   # once the box query isn't accepted, poll circles this long before trying it again
-BOX_TIMEOUT_S = 40.0                   # the whole country is about 3.7 MB (570 KB compressed)
+BOX_TIMEOUT_S = 40.0                   # the lower 48 alone is about 3.7 MB (570 KB compressed)
 BOX_GONE_CODES = (400, 403, 404, 405, 410)
 BOX_MIN_S, BOX_MAX_S = 20.0, 900.0     # box queries never closer together or further apart than this
 # Aircraft flying over the lower 48 by UTC hour, relative: the starting guess for TrafficCurve, from the
@@ -1158,7 +1159,7 @@ class Forecaster:
         self.clock = clock
         self.fetch = fetch or self._fetch_http
         self.fetch_box = fetch_box or self._fetch_box_http
-        self.use_box = True                    # poll the lower 48 in one request (see BOX_URL)
+        self.use_box = True                    # poll the whole area in one request (see BOX_URL)
         self.box_every_s = 0.0                 # 0 = spread the current key's daily quota evenly over the day
         self.box_next = 0.0                    # when the next box query is due
         self.box_off_until = 0.0               # box query not accepted: circles until then
@@ -2266,7 +2267,7 @@ class Forecaster:
             src.start({k: c for k, c in CIRCLES.items() if not self.demand_path or k in self.demand}, now)
 
     def italia_added(self, now):
-        """Aircraft over the lower 48 whose newest fix, at most ITALIA_ADDED_S old, is ADSBItalia's and that weren't in
+        """Aircraft in the area whose newest fix, at most ITALIA_ADDED_S old, is ADSBItalia's and that weren't in
         adsb.lol's last answer. None when there is no whole-country answer to compare with."""
         for hx, t in list(self.italia_fix.items()):
             tr = self.tracks.get(hx)
@@ -2283,7 +2284,7 @@ class Forecaster:
         return "Contains data from adsb.lol (ODbL)" + (f" and {adsbitalia.CREDIT}" if self.italia is not None else "")
 
     def _box_step(self, now):
-        """One query for the whole lower 48, when it is due."""
+        """One query for the whole area, when it is due."""
         # Not budget.available(): its burst limit would flatten the busy hours to the day's average.
         if self.budget.limit > 0 and self.budget.left(now) <= 0:
             return
@@ -2573,7 +2574,7 @@ if __name__ == "__main__":
                     help="demand file written by feed_server.py; only circles requested in the last 15 min are "
                          "polled. Pass an empty string to poll everywhere (default %(default)s)")
     ap.add_argument("--no-box", action="store_true",
-                    help="poll 250 NM circles only, never the whole lower 48 in one request")
+                    help="poll 250 NM circles only, never the whole area in one request")
     ap.add_argument("--box-every", type=float, default=0.0,
                     help="fixed seconds between whole-country queries; 0 = time them to keep the sum of position "
                          "ages lowest within the daily budget (default %(default)s)")

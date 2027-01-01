@@ -175,6 +175,25 @@ class BoxPoll(unittest.TestCase):
         self.assertTrue(self.fc.box_mode(self.clock()))
         self.assertGreater(self.fc.rate.pause_until, self.clock())
 
+    def test_one_request_covers_the_strips_past_the_borders(self):
+        urls = []
+        fc = af.Forecaster(clock=self.clock)
+        fc._get = lambda url, timeout: urls.append(url) or answer(self.clock(), [])
+        fc.fetch_box()
+        self.assertEqual(urls, ["https://api.adsb.lol/re-api/?box=22.5,52.5,-129.5,-62.5&jv2"])
+
+    def test_aircraft_past_the_borders_are_public_without_their_registrations(self):
+        r = answer(self.clock(), [("c01234", 51.05, -114.07), ("0d1234", 25.69, -100.32)])       # Calgary, Monterrey
+        r["ac"][0].update(r="C-FABC", flight="CFABC"); r["ac"][1].update(r="XA-ABC", flight="XAABC")
+        self.box_reply = lambda: r
+        self.fc.step()
+        self.assertEqual(set(self.fc.tracks), {"c01234", "0d1234"})
+        now = self.clock()
+        doc = self.fc.public_doc(now, 0.0, self.fc.snapshot(now, 0.0))
+        self.assertEqual(len(doc["aircraft"]), 2)
+        for word in ("FABC", "AABC", "c01234", "0d1234"):
+            self.assertNotIn(word, str(doc))
+
     def test_no_box_polls_circles(self):
         self.fc.use_box = False
         self.run_for(60)
